@@ -139,7 +139,9 @@ size_t bc_noise_write(
     uint8_t* out,
     size_t cap) {
     if(!bc_noise_my_turn(hs)) return 0;
-    size_t need = (hs->step == 0 ? 32 : hs->step == 1 ? 32 + 48 : 48) + payload_len + BC_NOISE_TAG;
+    // msg1 goes out before any key, so its payload has no tag
+    size_t need = (hs->step == 0 ? 32 : hs->step == 1 ? 32 + 48 + BC_NOISE_TAG : 48 + BC_NOISE_TAG) +
+                  payload_len;
     if(need > cap) return 0;
     uint8_t shared[32];
     size_t off = 0;

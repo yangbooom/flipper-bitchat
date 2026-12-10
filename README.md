@@ -14,7 +14,7 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 | 3. Identity (X25519 + Ed25519 on SD) and UTC clock | done |
 | 4. Announce: show up as a peer on the phone | done |
 | 5. Send and receive public messages (fragments, inflate) | done |
-| 6. Private chats (Noise XX, as responder) | done |
+| 6. Private chats (Noise XX, either side starts) | done |
 | 7. Relay (needs more than one link) | later |
 
 Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).

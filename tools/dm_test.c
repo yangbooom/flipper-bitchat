@@ -54,9 +54,12 @@ int main(void) {
     uint8_t m1[64], m2[128], m3[128], none[1];
     size_t l1 = bc_noise_write(&ios, NULL, 0, m1, sizeof(m1));
     assert(eq(m1, l1, "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"));
-    static BcDm dm;
-    int l2 = bc_dm_handshake(&dm, flp_s, flp_e, ios_id, m1, l1, m2, sizeof(m2));
-    assert(l2 == 96 && dm.state == BcDmWaitMsg3);
+    static BcDm slots[2];
+    BcDm* dmp = bc_dm_slot(slots, 2, ios_id, true);
+    assert(dmp == &slots[0] && bc_dm_slot(slots, 2, ios_id, false) == NULL); // not used until msg1
+    #define dm (*dmp)
+    int l2 = bc_dm_handshake(&dm, flp_id, flp_s, flp_e, ios_id, m1, l1, m2, sizeof(m2));
+    assert(l2 == 96 && dm.state == BcDmWaitMsg3 && !dm.ready);
     assert(eq(m2, 96, "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b"
                       "5cda1c2d8029877d73fad62823946ccd0c5da35c129100f43d33a59cf19ea8fc"
                       "dcc0e3e57a6099ef8d8c471633442810a99edb7da3ca516b038ed0156b450aa1"));
@@ -71,8 +74,26 @@ int main(void) {
     static BcDm other;
     other = dm;
     uint8_t wrong[8] = {1};
-    assert(bc_dm_handshake(&other, flp_s, flp_e, wrong, m3, l3, NULL, 0) == -1);
-    assert(bc_dm_handshake(&dm, flp_s, flp_e, ios_id, m3, l3, NULL, 0) == 0 && dm.state == BcDmReady);
+    assert(bc_dm_handshake(&other, flp_id, flp_s, flp_e, wrong, m3, l3, NULL, 0) == -1);
+    memcpy(other.peer, wrong, 8); // a msg3 from another peer id fails the static key check
+    assert(bc_dm_handshake(&other, flp_id, flp_s, flp_e, wrong, m3, l3, NULL, 0) == -1 && !other.ready);
+    assert(bc_dm_handshake(&dm, flp_id, flp_s, flp_e, ios_id, m3, l3, NULL, 0) == 0);
+    assert(dm.ready && dm.state == BcDmNone && dm.gen == 1);
+    assert(bc_dm_slot(slots, 2, ios_id, false) == dmp);
+    // another peer gets the free slot, then the table is full: a working session is never evicted
+    BcDm* b = bc_dm_slot(slots, 2, wrong, true);
+    assert(b == &slots[1]);
+    b->state = BcDmWaitMsg3;
+    uint8_t third[8] = {2};
+    assert(bc_dm_slot(slots, 2, third, true) == b); // a stale handshake is
+    b->ready = true;
+    uint8_t fourth[8] = {3};
+    assert(bc_dm_slot(slots, 2, fourth, true) == NULL);
+    // a forged msg1 in ios's name starts a handshake but keeps the keys until it completes
+    BcDm saved = dm;
+    assert(bc_dm_handshake(&dm, flp_id, flp_s, flp_e, ios_id, m1, l1, m2, sizeof(m2)) == 96);
+    assert(dm.ready && memcmp(dm.rx.k, saved.rx.k, 32) == 0);
+    dm = saved;
     assert(eq(dm.rx.k, 32, "141399b149034c671cc52b0ec1fcb71262d7ad66908d693bebe61b7b96344a35"));
     assert(eq(dm.tx.k, 32, "60527cc7e2d79cdaddd51660085b843ccd6f6c53947fc6c3cf13a11b0eb9af74"));
 
@@ -106,6 +127,40 @@ int main(void) {
     assert(!bc_dm_parse(bad1, sizeof(bad1), &id, &il, &text, &tl));
     assert(!bc_dm_parse(bad2, sizeof(bad2), &id, &il, &text, &tl));
     assert(!bc_dm_parse(bad3, sizeof(bad3), &id, &il, &text, &tl));
+    // the flipper initiates, an iOS responder answers (no official vector: a round trip)
+    static BcDm fi;
+    memcpy(fi.peer, ios_id, 8);
+    BcNoiseHs ir;
+    uint8_t ir_e[32];
+    memset(ir_e, 0x55, 32);
+    size_t n1 = bc_dm_initiate(&fi, flp_s, flp_e, ios_id, m1, 32); // exactly msg1, as the app passes
+    assert(n1 == 32 && fi.state == BcDmWaitMsg2);
+    bc_noise_init(&ir, false, ios_s, ir_e, NULL, 0);
+    assert(bc_noise_read(&ir, m1, n1, none, 0) == 0);
+    size_t n2 = bc_noise_write(&ir, NULL, 0, m2, sizeof(m2));
+    assert(n2 == 96);
+    assert(bc_dm_handshake(&fi, flp_id, flp_s, flp_e, wrong, m2, n2, m3, sizeof(m3)) == -1); // not its peer
+    assert(fi.state == BcDmWaitMsg2);
+    int n3 = bc_dm_handshake(&fi, flp_id, flp_s, flp_e, ios_id, m2, n2, m3, 64);
+    assert(n3 == 64 && fi.ready && fi.gen == 1);
+    assert(bc_noise_read(&ir, m3, n3, none, 0) == 0);
+    BcNoiseCipher ir_tx, ir_rx;
+    assert(bc_noise_split(&ir, &ir_tx, &ir_rx));
+    cl = bc_dm_seal(&fi, pt, pl, ct, sizeof(ct)); // flipper sends with k1 now
+    uint8_t back[300];
+    assert(bc_noise_open(&ir_rx, 0, NULL, 0, ct + 4, cl - 4, back) && memcmp(back, pt, pl) == 0);
+
+    // crossed msg1s: flp_id (19bd..) < ios_id (d19b..), so the flipper ignores iOS's msg1
+    bc_dm_initiate(&fi, flp_s, flp_e, ios_id, m1, sizeof(m1));
+    BcNoiseHs ii;
+    bc_noise_init(&ii, true, ios_s, ios_e, NULL, 0);
+    size_t x1 = bc_noise_write(&ii, NULL, 0, m2, sizeof(m2));
+    assert(bc_dm_handshake(&fi, flp_id, flp_s, flp_e, ios_id, m2, x1, m3, sizeof(m3)) == 0);
+    assert(fi.state == BcDmWaitMsg2);
+    // with the ids the other way round the flipper gives up its attempt and responds
+    uint8_t high[8] = {0xff};
+    assert(bc_dm_handshake(&fi, high, flp_s, flp_e, ios_id, m2, x1, m3, sizeof(m3)) == 96);
+    assert(fi.state == BcDmWaitMsg3);
     puts("dm_test ok");
     return 0;
 }

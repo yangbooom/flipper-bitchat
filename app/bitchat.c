@@ -1,11 +1,11 @@
 // bitchat peripheral: the phone connects, both sides announce, public messages go both ways.
 // every received frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging.
 // keys: up/down scroll, left/right pick a preset, ok opens the keyboard with it (send as is or
-// type over it), long ok does the same for a private message to the phone that opened a private
-// chat with us, back quits
+// type over it), long ok picks a peer for a private message, back quits
 #include <furi.h>
 #include <gui/gui.h>
 #include <gui/view_dispatcher.h>
+#include <gui/modules/submenu.h>
 #include <gui/modules/text_input.h>
 #include <input/input.h>
 #include <bt/bt_service/bt.h>
@@ -34,7 +34,9 @@
 #define BURST      5
 #define REFILL_MS  10000
 #define REPEAT_MS  (10 * 60 * 1000)
-enum { ViewChat, ViewKeyboard };
+enum { ViewChat, ViewKeyboard, ViewPeers };
+#define DM_SLOTS   4
+#define DM_WAIT_MS 10000 // iOS gives an initiator 10 s too
 #define NICKS      16
 #define LOG_PATH   APP_DATA_PATH("rx.log")
 #define KEYS_PATH  APP_DATA_PATH(".bt.keys")
@@ -76,8 +78,16 @@ typedef struct {
     TextInput* keyboard;
     char draft[DRAFT_LEN];
     bool draft_dm;
+    uint8_t draft_peer[BC_ID_LEN]; // the recipient is fixed when the keyboard opens
     char dm_header[40];
-    BcDm dm;
+    Submenu* peers;
+    BcDm dm[DM_SLOTS];
+    struct {
+        bool active;
+        uint8_t peer[BC_ID_LEN];
+        uint32_t tick;
+        char text[DRAFT_LEN];
+    } dm_pending; // typed before the session existed, sent once our handshake completes
     uint32_t dm_seen[8]; // message ids, iOS resends until it gets our delivered ack
     uint8_t dm_seen_next;
     uint8_t dm_buf[BC_ASM_MAX];
@@ -267,46 +277,76 @@ static uint32_t id_hash(const uint8_t* id, size_t len) {
     return h;
 }
 
-// sealed into a 0x11 frame to the session peer
-static bool dm_send(App* app, const uint8_t* pt, size_t len) {
-    uint8_t* sealed = app->dm_buf;
-    size_t n = bc_dm_seal(&app->dm, pt, len, sealed, 300);
-    if(!n) return false;
+static bool send_directed(App* app, uint8_t type, const uint8_t* to, const uint8_t* p, size_t n) {
     size_t fl = bc_frame_build_directed(
-        BC_NOISE_ENCRYPTED, bc_clock_now_ms(&app->clock), app->ident.peer_id, app->dm.peer, sealed,
-        n, app->tx, sizeof(app->tx));
+        type, bc_clock_now_ms(&app->clock), app->ident.peer_id, to, p, n, app->tx, sizeof(app->tx));
     return fl && bc_profile_send(app->profile, app->tx, fl);
 }
 
-// PROTOCOL.md 12: iOS initiates, the Flipper responds with msg2 and waits for msg3
+// sealed into a 0x11 frame to the slot's peer
+static bool dm_send(App* app, BcDm* dm, const uint8_t* pt, size_t len) {
+    size_t n = bc_dm_seal(dm, pt, len, app->dm_buf, 300);
+    return n && send_directed(app, BC_NOISE_ENCRYPTED, dm->peer, app->dm_buf, n);
+}
+
+// PROTOCOL.md 12.5: a fresh uuid string as the message id, text <= 255 bytes
+static void send_dm_now(App* app, BcDm* dm, const char* text) {
+    uint8_t r[16];
+    furi_hal_random_fill_buf(r, sizeof(r));
+    r[6] = (r[6] & 0x0F) | 0x40; // uuid v4
+    r[8] = (r[8] & 0x3F) | 0x80;
+    char id[37];
+    snprintf(
+        id, sizeof(id), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", r[0],
+        r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14],
+        r[15]);
+    uint8_t pt[1 + 2 + 36 + 2 + DRAFT_LEN];
+    size_t n = bc_dm_message(id, text, pt, sizeof(pt));
+    if(!n || !dm_send(app, dm, pt, n)) {
+        add_line(app, "DM send failed");
+        return;
+    }
+    add_line(app, "[DM] me > %s: %s", nick_of(app, dm->peer), text);
+}
+
+// PROTOCOL.md 12: XX either way round; a slot per peer, a working one is never taken over
 static void handle_handshake(App* app, const BcFrame* f) {
-    uint8_t e_sk[32], msg2[96];
+    BcDm* dm = bc_dm_slot(app->dm, DM_SLOTS, f->sender, f->payload_len == 32);
+    if(!dm) {
+        add_line(app, "DM from %s refused: busy", nick_of(app, f->sender));
+        return;
+    }
+    uint8_t e_sk[32], reply[96];
+    uint32_t gen = dm->gen;
     furi_hal_random_fill_buf(e_sk, sizeof(e_sk));
     int n = bc_dm_handshake(
-        &app->dm, app->ident.noise_sk, e_sk, f->sender, f->payload, f->payload_len, msg2,
-        sizeof(msg2));
+        dm, app->ident.peer_id, app->ident.noise_sk, e_sk, f->sender, f->payload, f->payload_len,
+        reply, sizeof(reply));
     memset(e_sk, 0, sizeof(e_sk)); // copied into the handshake state
     if(n < 0) {
-        add_line(app, "DM handshake refused");
+        add_line(app, "DM handshake with %s failed", nick_of(app, f->sender));
         return;
     }
-    if(n > 0) {
-        size_t fl = bc_frame_build_directed(
-            BC_NOISE_HANDSHAKE, bc_clock_now_ms(&app->clock), app->ident.peer_id, f->sender, msg2,
-            n, app->tx, sizeof(app->tx));
-        if(!fl || !bc_profile_send(app->profile, app->tx, fl)) add_line(app, "DM send failed");
+    if(n > 0 && !send_directed(app, BC_NOISE_HANDSHAKE, f->sender, reply, n)) {
+        add_line(app, "DM send failed");
         return;
     }
+    if(dm->gen == gen) return; // not complete yet
     add_line(app, "DM open with %s", nick_of(app, f->sender));
+    if(app->dm_pending.active && memcmp(app->dm_pending.peer, f->sender, BC_ID_LEN) == 0) {
+        app->dm_pending.active = false;
+        send_dm_now(app, dm, app->dm_pending.text);
+    }
 }
 
 static void handle_encrypted(App* app, const BcFrame* f) {
-    if(app->dm.state != BcDmReady || memcmp(f->sender, app->dm.peer, BC_ID_LEN) != 0) {
+    BcDm* dm = bc_dm_slot(app->dm, DM_SLOTS, f->sender, false);
+    if(!dm || !dm->ready) {
         FURI_LOG_D(TAG, "0x11 without a session"); // iOS re-handshakes on its own
         return;
     }
     uint8_t* pt = app->plain;
-    int n = bc_dm_open(&app->dm, f->payload, f->payload_len, pt, sizeof(app->plain));
+    int n = bc_dm_open(dm, f->payload, f->payload_len, pt, sizeof(app->plain));
     if(n < 1) {
         FURI_LOG_W(TAG, "0x11 does not open");
         return;
@@ -330,7 +370,7 @@ static void handle_encrypted(App* app, const BcFrame* f) {
         uint8_t ack[1 + 255];
         ack[0] = BC_DM_DELIVERED;
         memcpy(&ack[1], id, id_len);
-        if(!dm_send(app, ack, 1 + id_len)) FURI_LOG_W(TAG, "ack not sent");
+        if(!dm_send(app, dm, ack, 1 + id_len)) FURI_LOG_W(TAG, "ack not sent");
     } else if(pt[0] == BC_DM_DELIVERED || pt[0] == BC_DM_READ) {
         add_line(app, "[DM] %s", pt[0] == BC_DM_READ ? "read" : "delivered");
     } else {
@@ -514,29 +554,33 @@ static void redraw(App* app) {
     view_commit_model(app->chat, true);
 }
 
-// PROTOCOL.md 12.5: a fresh uuid string as the message id, text <= 255 bytes.
-// ponytail: no outbox, a DM sent while the session is down is lost; iOS keeps its own until acked
+// to the peer picked when the keyboard opened; without a session, starts one and sends on msg2.
+// ponytail: one message waits at a time and nothing is resent; iOS keeps its own until acked
 static void send_dm(App* app, const char* text) {
-    if(app->dm.state != BcDmReady) {
-        add_line(app, "no private chat: open one from the phone");
+    const uint8_t* to = app->draft_peer;
+    BcDm* dm = bc_dm_slot(app->dm, DM_SLOTS, to, false);
+    if(dm && dm->ready) {
+        send_dm_now(app, dm, text);
         return;
     }
-    uint8_t r[16];
-    furi_hal_random_fill_buf(r, sizeof(r));
-    r[6] = (r[6] & 0x0F) | 0x40; // uuid v4
-    r[8] = (r[8] & 0x3F) | 0x80;
-    char id[37];
-    snprintf(
-        id, sizeof(id), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", r[0],
-        r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14],
-        r[15]);
-    uint8_t pt[1 + 2 + 36 + 2 + DRAFT_LEN];
-    size_t n = bc_dm_message(id, text, pt, sizeof(pt));
-    if(!n || !dm_send(app, pt, n)) {
-        add_line(app, "DM send failed");
+    if(app->dm_pending.active) {
+        add_line(app, "DM: still connecting to %s", nick_of(app, app->dm_pending.peer));
         return;
     }
-    add_line(app, "[DM] me: %s", text);
+    dm = bc_dm_slot(app->dm, DM_SLOTS, to, true);
+    uint8_t e_sk[32], msg1[32];
+    furi_hal_random_fill_buf(e_sk, sizeof(e_sk));
+    size_t n = dm ? bc_dm_initiate(dm, app->ident.noise_sk, e_sk, to, msg1, sizeof(msg1)) : 0;
+    memset(e_sk, 0, sizeof(e_sk));
+    if(!n || !send_directed(app, BC_NOISE_HANDSHAKE, to, msg1, n)) {
+        add_line(app, dm ? "DM send failed" : "DM: too many chats");
+        return;
+    }
+    app->dm_pending.active = true;
+    memcpy(app->dm_pending.peer, to, BC_ID_LEN);
+    app->dm_pending.tick = furi_get_tick();
+    strlcpy(app->dm_pending.text, text, sizeof(app->dm_pending.text));
+    add_line(app, "DM: connecting to %s", nick_of(app, to));
 }
 
 // the keyboard has no space key ('_' long-pressed gives one): in chat '_' is a space
@@ -551,6 +595,26 @@ static void on_typed(void* ctx) {
     view_dispatcher_switch_to_view(app->vd, ViewChat);
 }
 
+// the preset as default text: ok on "save" sends it, the first key typed replaces it
+static void open_keyboard(App* app, const char* header) {
+    strlcpy(app->draft, presets[app->preset], sizeof(app->draft));
+    text_input_reset(app->keyboard);
+    strlcpy(app->dm_header, header, sizeof(app->dm_header));
+    text_input_set_header_text(app->keyboard, app->dm_header);
+    text_input_set_result_callback(app->keyboard, on_typed, app, app->draft, sizeof(app->draft), true);
+    view_dispatcher_switch_to_view(app->vd, ViewKeyboard);
+}
+
+static void on_peer(void* ctx, uint32_t index) {
+    App* app = ctx;
+    Nick* n = &app->nicks[index];
+    memcpy(app->draft_peer, n->id, BC_ID_LEN);
+    app->draft_dm = true;
+    char header[40];
+    snprintf(header, sizeof(header), "DM %s (_ = space)", n->nick);
+    open_keyboard(app, header);
+}
+
 static bool on_chat_input(InputEvent* ev, void* ctx) {
     App* app = ctx;
     bool long_ok = ev->type == InputTypeLong && ev->key == InputKeyOk;
@@ -562,22 +626,24 @@ static bool on_chat_input(InputEvent* ev, void* ctx) {
     if(ev->key == InputKeyLeft) app->preset = (app->preset + PRESETS - 1) % PRESETS;
     if(ev->key == InputKeyRight) app->preset = (app->preset + 1) % PRESETS;
     if((ev->type == InputTypeShort && ev->key == InputKeyOk) || long_ok) {
-        // the preset as default text: ok on "save" sends it, the first key typed replaces it
-        app->draft_dm = long_ok;
-        if(long_ok && app->dm.state != BcDmReady) {
-            add_line(app, "no private chat: open one from the phone");
-            redraw(app);
-            return true;
+        if(long_ok) {
+            submenu_reset(app->peers);
+            submenu_set_header(app->peers, "private message to");
+            size_t count = 0;
+            for(size_t i = 0; i < NICKS; i++) {
+                if(!app->nicks[i].nick[0]) continue;
+                submenu_add_item(app->peers, app->nicks[i].nick, i, on_peer, app);
+                count++;
+            }
+            if(count) {
+                view_dispatcher_switch_to_view(app->vd, ViewPeers);
+            } else {
+                add_line(app, "no peers seen yet");
+            }
+        } else {
+            app->draft_dm = false;
+            open_keyboard(app, "public (_ = space)");
         }
-        strlcpy(app->draft, presets[app->preset], sizeof(app->draft));
-        text_input_reset(app->keyboard);
-        snprintf(
-            app->dm_header, sizeof(app->dm_header), "%s%s (_ = space)", long_ok ? "DM " : "",
-            long_ok ? nick_of(app, app->dm.peer) : "public");
-        text_input_set_header_text(app->keyboard, app->dm_header);
-        text_input_set_result_callback(
-            app->keyboard, on_typed, app, app->draft, sizeof(app->draft), true);
-        view_dispatcher_switch_to_view(app->vd, ViewKeyboard);
     }
     if(ev->key == InputKeyBack) return false; // leaves through the navigation callback
     redraw(app);
@@ -603,6 +669,12 @@ static void on_tick(void* ctx) {
        (int32_t)(furi_get_tick() - app->next_announce) >= 0) {
         send_announce(app);
         app->next_announce = furi_get_tick() + furi_ms_to_ticks(10000);
+    }
+    if(app->dm_pending.active && furi_get_tick() - app->dm_pending.tick > furi_ms_to_ticks(DM_WAIT_MS)) {
+        app->dm_pending.active = false;
+        add_line(app, "DM: %s did not answer", nick_of(app, app->dm_pending.peer));
+        BcDm* dm = bc_dm_slot(app->dm, DM_SLOTS, app->dm_pending.peer, false);
+        if(dm && !dm->ready) memset(dm, 0, sizeof(*dm)); // frees the slot
     }
     RxItem* item = app->item;
     while(furi_message_queue_get(app->rx, item, 0) == FuriStatusOk) {
@@ -653,6 +725,9 @@ int32_t bitchat_main(void* p) {
     app->keyboard = text_input_alloc();
     view_set_previous_callback(text_input_get_view(app->keyboard), back_to_chat);
     view_dispatcher_add_view(app->vd, ViewKeyboard, text_input_get_view(app->keyboard));
+    app->peers = submenu_alloc();
+    view_set_previous_callback(submenu_get_view(app->peers), back_to_chat);
+    view_dispatcher_add_view(app->vd, ViewPeers, submenu_get_view(app->peers));
     Gui* gui = furi_record_open(RECORD_GUI);
     view_dispatcher_attach_to_gui(app->vd, gui, ViewDispatcherTypeFullscreen);
     view_dispatcher_switch_to_view(app->vd, ViewChat);
@@ -679,6 +754,8 @@ int32_t bitchat_main(void* p) {
 
     view_dispatcher_remove_view(app->vd, ViewChat);
     view_dispatcher_remove_view(app->vd, ViewKeyboard);
+    view_dispatcher_remove_view(app->vd, ViewPeers);
+    submenu_free(app->peers);
     view_dispatcher_free(app->vd);
     view_free(app->chat);
     text_input_free(app->keyboard);
@@ -688,7 +765,8 @@ int32_t bitchat_main(void* p) {
     free(app->item);
     free(app->ble_item);
     memset(&app->ident, 0, sizeof(app->ident)); // secret keys
-    memset(&app->dm, 0, sizeof(app->dm));
+    memset(app->dm, 0, sizeof(app->dm));
+    memset(&app->dm_pending, 0, sizeof(app->dm_pending));
     furi_message_queue_free(app->rx);
     furi_mutex_free(app->mutex);
     free(app);

@@ -1,6 +1,6 @@
 #pragma once
 // private chat with one peer over Noise XX, as iOS bitchat does it (PROTOCOL.md 12).
-// the Flipper only responds: iOS initiates when its user opens the chat.
+// either side may initiate; crossed msg1s resolve like iOS: the lower peer id stays initiator.
 #include "noise.h"
 #include "proto.h"
 
@@ -12,25 +12,46 @@
 
 typedef enum {
     BcDmNone,
-    BcDmWaitMsg3,
-    BcDmReady,
+    BcDmWaitMsg2, // we initiated
+    BcDmWaitMsg3, // they initiated
 } BcDmState;
 
-// ponytail: one session, the phone in front of the Flipper. a msg1 from anyone replaces it
+// one per peer. a handshake runs beside the transport keys and replaces them only once it is
+// complete and authenticated, so a forged msg1 cannot tear down a working session
 typedef struct {
-    BcDmState state;
     uint8_t peer[BC_ID_LEN];
+    BcDmState state; // handshake in progress
     BcNoiseHs hs;
+    bool ready; // tx/rx hold transport keys
+    uint32_t gen; // counts completed handshakes
     BcNoiseCipher tx, rx;
     uint64_t rx_top; // highest nonce received + 1 (0: none yet)
     uint64_t rx_seen; // bit i: nonce rx_top - 1 - i was received
 } BcDm;
 
-/** a 0x10 payload from sender. msg1 (32 B) starts a new session as responder with ephemeral e_sk
- * and writes msg2 to out (returns its length). msg3 (64 B) completes it (returns 0, state Ready).
- * returns -1 when the message is refused */
+/** the slot of peer, or with create a free one (else one whose handshake never completed).
+ * NULL when none: a peer with keys is never evicted */
+BcDm* bc_dm_slot(BcDm* dms, size_t n, const uint8_t peer[BC_ID_LEN], bool create);
+
+/** starts a handshake to peer as initiator: msg1 (32 B) to out. returns its length, 0 on failure */
+size_t bc_dm_initiate(
+    BcDm* dm,
+    const uint8_t s_sk[32],
+    const uint8_t e_sk[32],
+    const uint8_t peer[BC_ID_LEN],
+    uint8_t* out,
+    size_t cap);
+
+/** a 0x10 payload from sender, for the slot of sender. returns the length of the reply written
+ * to out, 0 when nothing is to be sent, -1 when refused. transport keys are kept until a
+ * handshake completes (gen then increments).
+ * msg1 (32 B): new handshake as responder with ephemeral e_sk, replies msg2. while our own msg1
+ *   to the same peer is pending, it is ignored if our peer id (me) is the lower one.
+ * msg2 (96 B, we initiated): replies msg3, complete.
+ * msg3 (64 B, they initiated): complete. */
 int bc_dm_handshake(
     BcDm* dm,
+    const uint8_t me[BC_ID_LEN],
     const uint8_t s_sk[32],
     const uint8_t e_sk[32],
     const uint8_t sender[BC_ID_LEN],
