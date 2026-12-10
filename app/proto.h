@@ -95,3 +95,26 @@ size_t bc_frame_build(
     const uint8_t sign_sk[64],
     uint8_t* out,
     size_t cap);
+
+// ---- rx helpers (PROTOCOL.md 6, 7) ----
+
+/** raw DEFLATE (RFC 1951) of a compressed payload. true only if it inflates to exactly
+ * expect bytes, which must fit cap */
+bool bc_inflate(const uint8_t* src, size_t len, uint8_t* dst, size_t expect, size_t cap);
+
+#define BC_ASM_MAX 2048
+
+/** one fragment reassembly at a time, fragments in order (as iOS sends them on one link) */
+typedef struct {
+    bool active;
+    uint8_t sender[BC_ID_LEN];
+    uint8_t id[8];
+    uint16_t total, next;
+    uint8_t type;
+    size_t len;
+    uint8_t buf[BC_ASM_MAX];
+} BcAssembly;
+
+/** feeds a decoded fragment frame (type 0x20). returns the length of the complete original
+ * frame in a->buf once the last slice arrived, else 0 */
+size_t bc_fragment_add(BcAssembly* a, const BcFrame* f);

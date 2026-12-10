@@ -1,5 +1,6 @@
 #include "proto.h"
 #include "lib/monocypher/monocypher-ed25519.h"
+#include "lib/uzlib/uzlib.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -213,4 +214,63 @@ size_t bc_frame_build(
     if(!plen) return 0;
     out[11] = BC_FLAG_SIGNATURE;
     return n + BC_SIG_LEN;
+}
+
+bool bc_inflate(const uint8_t* src, size_t len, uint8_t* dst, size_t expect, size_t cap) {
+    if(expect == 0 || expect > cap) return false;
+    struct uzlib_uncomp* d = malloc(sizeof(*d)); // ~1.3 KB of huffman trees
+    if(!d) return false;
+    memset(d, 0, sizeof(*d));
+    uzlib_init();
+    uzlib_uncompress_init(d, NULL, 0); // whole output in memory: back references stay inside dst
+    d->source = src;
+    d->source_limit = src + len;
+    d->source_read_cb = NULL;
+    d->dest_start = d->dest = dst;
+    d->dest_limit = dst + expect;
+    int r;
+    do {
+        r = uzlib_uncompress(d);
+    } while(r == TINF_OK && d->dest < d->dest_limit);
+    // exactly expect bytes. a stream with more stays unread: uzlib writes its first byte before it
+    // checks dest_limit, so calling it again on a full buffer would overrun it (asan found that)
+    bool ok = d->dest == d->dest_limit;
+    free(d);
+    return ok;
+}
+
+size_t bc_fragment_add(BcAssembly* a, const BcFrame* f) {
+    if(f->payload_len < 14) return 0; // header + at least one byte of slice
+    const uint8_t* p = f->payload;
+    uint16_t index = (uint16_t)be(&p[8], 2), total = (uint16_t)be(&p[10], 2);
+    uint8_t type = p[12];
+    const uint8_t* slice = &p[13];
+    size_t slice_len = f->payload_len - 13;
+    if(total == 0 || index >= total || type == BC_TYPE_FRAGMENT) return 0;
+
+    bool same = a->active && memcmp(a->sender, f->sender, BC_ID_LEN) == 0 &&
+                memcmp(a->id, p, 8) == 0;
+    if(index == 0) {
+        // ponytail: one assembly at a time, a new fragment 0 replaces it. keep a few if relays
+        // ever interleave fragmented frames from several senders
+        a->active = true;
+        memcpy(a->sender, f->sender, BC_ID_LEN);
+        memcpy(a->id, p, 8);
+        a->total = total;
+        a->type = type;
+        a->next = 0;
+        a->len = 0;
+    } else if(!same || index != a->next || total != a->total || type != a->type) {
+        if(same) a->active = false; // a gap: this frame cannot complete any more
+        return 0;
+    }
+    if(slice_len > BC_ASM_MAX - a->len) {
+        a->active = false;
+        return 0;
+    }
+    memcpy(&a->buf[a->len], slice, slice_len);
+    a->len += slice_len;
+    if(++a->next < a->total) return 0;
+    a->active = false;
+    return a->len;
 }

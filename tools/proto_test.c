@@ -1,7 +1,7 @@
 // host check for app/proto.c against bitchat's official vectors (tools/vectors.h), plus, when given,
 // a local capture of real frames (rx.log lines; never committed: it identifies real devices):
 // cc -Wall -Wextra -fsanitize=address,undefined -I app -I tools app/proto.c app/lib/monocypher/*.c \
-//   tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test [captures/rx.log]
+//   app/lib/uzlib/*.c tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test [captures/rx.log]
 #include <CommonCrypto/CommonDigest.h>
 #include <assert.h>
 #include <stdio.h>
@@ -94,7 +94,73 @@ static void fragments(void) {
     assert(eq_hex(joined, n, vec_fragment_inner));
     BcFrame f;
     assert(bc_frame_decode(joined, n, &f) && f.type == BC_TYPE_MESSAGE);
-    puts("fragmentation layout ok");
+
+    // reassembly: in order completes, a gap or a foreign fragment does not
+    static BcAssembly a;
+    size_t count = sizeof(vec_fragment_payloads) / sizeof(vec_fragment_payloads[0]);
+    uint8_t frags[8][256];
+    BcFrame ff[8];
+    for(size_t i = 0; i < count; i++) {
+        memset(&ff[i], 0, sizeof(ff[i]));
+        ff[i].type = BC_TYPE_FRAGMENT;
+        ff[i].sender = f.sender;
+        ff[i].payload = frags[i];
+        ff[i].payload_len = unhex(vec_fragment_payloads[i], frags[i]);
+    }
+    for(size_t i = 0; i < count; i++) {
+        size_t len = bc_fragment_add(&a, &ff[i]);
+        assert(i + 1 < count ? len == 0 : eq_hex(a.buf, len, vec_fragment_inner));
+    }
+    for(size_t i = 0; i < count; i++) {
+        if(i != 1) assert(bc_fragment_add(&a, &ff[i]) == 0); // fragment 1 missing
+    }
+    uint8_t other[8] = {9};
+    for(size_t i = 0; i < count; i++) {
+        BcFrame g = ff[i];
+        if(i == count - 1) g.sender = other;
+        assert(bc_fragment_add(&a, &g) == 0);
+    }
+    puts("fragmentation layout + reassembly ok");
+}
+
+// rfc 1951 blocks: stored (official vectors), fixed huffman (PROTOCOL.md 7), dynamic (python zlib)
+static const char* const huff_fixed = "2bc94855c84d2dce50c82c56282d50c84b4d2c5228018ae5e517956428a42796a45a2b14a5e624562a1495e6e565e6a52b24e6e428a496a582d87a60a5e46b0700";
+static const char* const huff_fixed_text = "the mesh is up near the north gate; relay running all evening. the mesh is up near the north gate; relay running all evening.";
+static const char* const huff_dyn = "d5cc490ec2300c85e1abf80015629e9648dd710927751297d409755a86d313b805bba74fbf9ee162031648338d70b9b6672881c045ceb9429f58f427036968a046ec981450244d62499b3a3b6071114bf598c47f5b454fba00f3c7efcbd57ab3dded0fc7131adb91f381fb5b1c24e5fba8659a1fcfd7fb03";
+static const char* const huff_dyn_text = "bitchat over BLE: the flipper joins the mesh, verifies announces, and inflates long messages. bitchat over BLE: the flipper joins the mesh, verifies announces, and inflates long messages. bitchat over BLE: the flipper joins the mesh, verifies announces, and inflates long messages. 0123456789abcdefghijklmnopqrstuvwxyz";
+
+static void inflate(void) {
+    static uint8_t in[BUF], out[BUF];
+    const char* streams[2][2] = {{huff_fixed, huff_fixed_text}, {huff_dyn, huff_dyn_text}};
+    for(int k = 0; k < 2; k++) {
+        size_t len = unhex(streams[k][0], in), want = strlen(streams[k][1]);
+        assert(bc_inflate(in, len, out, want, sizeof(out)) && memcmp(out, streams[k][1], want) == 0);
+        assert(!bc_inflate(in, len, out, want + 1, sizeof(out))); // stream ends short of the size
+        assert(!bc_inflate(in, len / 2, out, want, sizeof(out))); // truncated
+        assert(!bc_inflate(in, len, out, want, want - 1)); // does not fit
+    }
+    for(size_t i = 0; i < sizeof(vec_signed) / sizeof(vec_signed[0]); i++) {
+        size_t len = unhex(vec_signed[i].wire, in);
+        BcFrame f;
+        assert(bc_frame_decode(in, len, &f));
+        if(!(f.flags & BC_FLAG_COMPRESSED)) continue;
+        assert(bc_inflate(f.payload, f.payload_len, out, f.original_size, sizeof(out)));
+        assert(memcmp(out, vec_signed[i].text, f.original_size) == 0);
+    }
+    // fuzz: mutated streams must fail or succeed without touching memory outside the buffers (asan)
+    srand(1);
+    for(int round = 0; round < 1000000; round++) {
+        size_t len = unhex(streams[round & 1][0], in), want = strlen(streams[round & 1][1]);
+        if(round % 10 == 0) { // random garbage, random claimed size
+            for(size_t i = 0; i < len; i++) in[i] = (uint8_t)rand();
+            want = 1 + rand() % 400;
+        }
+        for(int m = rand() % 4; m >= 0; m--) in[rand() % len] ^= (uint8_t)(1 << (rand() % 8));
+        uint8_t* exact = malloc(want); // exact size, so asan sees any overrun
+        bc_inflate(in, len, exact, want, want);
+        free(exact);
+    }
+    puts("inflate fixed, dynamic, stored, fuzz ok");
 }
 
 static void keys(void) {
@@ -216,6 +282,7 @@ int main(int argc, char** argv) {
     frames();
     announces();
     fragments();
+    inflate();
     keys();
     signing();
     tx();

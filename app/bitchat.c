@@ -1,5 +1,6 @@
-// milestone 2: be a bitchat peripheral, receive the phone's frames, decode and show them.
-// every frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging over the cli.
+// bitchat peripheral: the phone connects, both sides announce, public messages go both ways.
+// every received frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging.
+// keys: up/down scroll, left/right pick a message, ok sends it, back quits
 #include <furi.h>
 #include <gui/gui.h>
 #include <input/input.h>
@@ -16,8 +17,10 @@
 
 #define TAG        "bitchat"
 #define RX_DEPTH   4
-#define LINES      5
-#define LINE_LEN   40
+#define ROWS       48 // history
+#define ROW_LEN    22 // ponytail: fixed wrap at 21 chars of the secondary font, measure if it clips
+#define VISIBLE    4
+#define SEEN       32
 #define NICKS      16
 #define LOG_PATH   APP_DATA_PATH("rx.log")
 #define KEYS_PATH  APP_DATA_PATH(".bt.keys")
@@ -41,15 +44,21 @@ typedef struct {
     BtStatus bt_status;
     uint16_t mtu;
     bool subscribed;
-    char lines[LINES][LINE_LEN];
-    uint8_t line_next;
+    char rows[ROWS][ROW_LEN];
+    uint8_t row_next, row_count, scroll;
+    uint8_t preset;
+    uint64_t last_tx_ts;
+    uint32_t seen[SEEN]; // verified messages, iOS relays copies (PROTOCOL.md 9)
+    uint8_t seen_next;
+    BcAssembly assembly;
+    uint8_t plain[BC_ASM_MAX]; // inflated payload
     Nick nicks[NICKS];
     Storage* storage;
     BcIdentity ident;
     BcClock clock;
     FuriHalBleProfileBase* profile;
     uint32_t next_announce; // tick
-    uint8_t tx[256];
+    uint8_t tx[512];
     // filled on the ble event thread (its stack is 1280 B, too small for an RxItem); the queue copies it
     RxItem* ble_item;
 } App;
@@ -69,15 +78,36 @@ static void on_bt_status(BtStatus status, void* ctx) {
     app->bt_status = status;
 }
 
+static const char* const presets[] = {
+    "hi from flipper", "ok", "yes", "no", "on my way", "lol", "brb", "testing 1 2 3",
+};
+#define PRESETS (sizeof(presets) / sizeof(presets[0]))
+
+// the flipper fonts have no hangul or emoji: each non-ascii character shows as one '?'
 static void add_line(App* app, const char* fmt, ...) {
+    char text[320];
     va_list args;
     va_start(args, fmt);
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    vsnprintf(app->lines[app->line_next], LINE_LEN, fmt, args);
-    FURI_LOG_I(TAG, "%s", app->lines[app->line_next]);
-    app->line_next = (app->line_next + 1) % LINES;
-    furi_mutex_release(app->mutex);
+    vsnprintf(text, sizeof(text), fmt, args);
     va_end(args);
+    FURI_LOG_I(TAG, "%s", text);
+
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    char* row = NULL;
+    size_t col = ROW_LEN - 1; // full: the first character opens a new row
+    for(const uint8_t* c = (const uint8_t*)text; *c; c++) {
+        if((*c & 0xC0) == 0x80) continue; // utf-8 continuation byte
+        if(col == ROW_LEN - 1) {
+            row = app->rows[app->row_next];
+            app->row_next = (app->row_next + 1) % ROWS;
+            if(app->row_count < ROWS) app->row_count++;
+            if(app->scroll && app->scroll < app->row_count - VISIBLE) app->scroll++; // stay put
+            col = 0;
+            memset(row, 0, ROW_LEN);
+        }
+        row[col++] = *c >= 0x80 ? '?' : *c < 0x20 ? ' ' : (char)*c;
+    }
+    furi_mutex_release(app->mutex);
 }
 
 static Nick* find_nick(App* app, const uint8_t* id) {
@@ -168,6 +198,89 @@ static void send_announce(App* app) {
     FURI_LOG_I(TAG, "announced as %s (%u B, mtu %u)", nick, (unsigned)len, app->mtu);
 }
 
+static uint32_t seen_key(const BcFrame* f) {
+    uint32_t h = 2166136261u; // fnv-1a over sender, timestamp, type
+    for(int i = 0; i < BC_ID_LEN; i++) h = (h ^ f->sender[i]) * 16777619u;
+    for(int i = 0; i < 8; i++) h = (h ^ (uint8_t)(f->timestamp >> (8 * i))) * 16777619u;
+    return (h ^ f->type) * 16777619u;
+}
+
+static bool seen_before(App* app, uint32_t key) {
+    for(size_t i = 0; i < SEEN; i++) {
+        if(app->seen[i] == key) return true;
+    }
+    return false;
+}
+
+static void dispatch(App* app, const uint8_t* raw, const BcFrame* f);
+
+// PROTOCOL.md 6: the slices of one original frame, in order, then decoded as a normal frame
+static void handle_fragment(App* app, const BcFrame* f) {
+    size_t len = bc_fragment_add(&app->assembly, f);
+    if(!len) return;
+    BcFrame inner;
+    if(!bc_frame_decode(app->assembly.buf, len, &inner) || inner.type != app->assembly.type ||
+       memcmp(inner.sender, app->assembly.sender, BC_ID_LEN) != 0) {
+        add_line(app, "?? bad reassembled frame");
+        return;
+    }
+    dispatch(app, app->assembly.buf, &inner); // never recurses again: inner is no fragment
+}
+
+static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
+    if(memcmp(frame->sender, app->ident.peer_id, BC_ID_LEN) == 0) return; // our own, relayed back
+    BcFrame f = *frame;
+    if(f.flags & BC_FLAG_COMPRESSED) {
+        // signatures cover the compressed bytes (raw), the handlers below see the plain payload
+        if(!bc_inflate(f.payload, f.payload_len, app->plain, f.original_size, sizeof(app->plain))) {
+            add_line(app, "?? %s: cannot inflate %luB", bc_type_name(f.type), f.original_size);
+            return;
+        }
+        f.payload = app->plain;
+        f.payload_len = f.original_size;
+    }
+    switch(f.type) {
+    case BC_TYPE_ANNOUNCE: {
+        BcAnnounce a;
+        if(!bc_announce_parse(f.payload, f.payload_len, &a)) {
+            add_line(app, "ANN bad tlv");
+            break;
+        }
+        const char* err = check_announce(app, raw, frame, &a);
+        if(err) {
+            add_line(app, "ANN rejected: %s", err);
+        } else if(!remember_nick(app, f.sender, &a)) {
+            add_line(app, "ANN ignored: peer table full");
+        } else {
+            // the clock is learnt only from verified frames
+            bc_clock_learn(app->storage, &app->clock, f.timestamp);
+            FURI_LOG_I(TAG, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
+        }
+        break;
+    }
+    case BC_TYPE_MESSAGE: {
+        Nick* from = find_nick(app, f.sender);
+        if(!from || !bc_frame_verify(raw, frame, from->key)) {
+            // iOS drops these; show them marked so spoofing stays visible while debugging
+            add_line(app, "%s (unverified)", nick_of(app, f.sender));
+            break;
+        }
+        uint32_t key = seen_key(&f);
+        if(seen_before(app, key)) break; // remembered only once verified: a forgery cannot mask it
+        app->seen[app->seen_next] = key;
+        app->seen_next = (app->seen_next + 1) % SEEN;
+        bc_clock_learn(app->storage, &app->clock, f.timestamp);
+        add_line(app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 280u), f.payload);
+        break;
+    }
+    case BC_TYPE_FRAGMENT:
+        handle_fragment(app, &f);
+        break;
+    default: // sync requests, prekey bundles, ...: nothing to show
+        FURI_LOG_D(TAG, "%s from %s", bc_type_name(f.type), nick_of(app, f.sender));
+    }
+}
+
 static void handle_frame(App* app, const uint8_t* data, size_t len) {
     log_frame(app, data, len);
     BcFrame f;
@@ -175,55 +288,27 @@ static void handle_frame(App* app, const uint8_t* data, size_t len) {
         add_line(app, "?? undecodable %u B", (unsigned)len);
         return;
     }
-    if(memcmp(f.sender, app->ident.peer_id, BC_ID_LEN) == 0) return; // our own, relayed back
-    switch(f.type) {
-    case BC_TYPE_ANNOUNCE: {
-        BcAnnounce a;
-        if(f.flags & BC_FLAG_COMPRESSED) {
-            add_line(app, "ANN compressed (todo)");
-        } else if(bc_announce_parse(f.payload, f.payload_len, &a)) {
-            const char* err = check_announce(app, data, &f, &a);
-            if(err) {
-                add_line(app, "ANN rejected: %s", err);
-            } else if(!remember_nick(app, f.sender, &a)) {
-                add_line(app, "ANN ignored: peer table full");
-            } else {
-                // the clock is learnt only from verified frames
-                bc_clock_learn(app->storage, &app->clock, f.timestamp);
-                add_line(app, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
-            }
-        } else {
-            add_line(app, "ANN bad tlv");
-        }
-        break;
+    dispatch(app, data, &f);
+}
+
+// PROTOCOL.md 4: raw utf-8, v1, ttl 7, signed, broadcast
+static void send_message(App* app, const char* text) {
+    if(!app->subscribed || !app->clock.known) {
+        add_line(app, "not linked to a phone yet");
+        return;
     }
-    case BC_TYPE_MESSAGE: {
-        Nick* from = find_nick(app, f.sender);
-        if(!from || !bc_frame_verify(data, &f, from->key)) {
-            // iOS drops these; show them marked so spoofing stays visible while debugging
-            add_line(app, "%s (unverified)", nick_of(app, f.sender));
-            break;
-        }
-        bc_clock_learn(app->storage, &app->clock, f.timestamp);
-        if(f.flags & BC_FLAG_COMPRESSED) {
-            add_line(app, "%s: (deflate %luB)", nick_of(app, f.sender), f.original_size);
-        } else {
-            add_line(
-                app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 30u), f.payload);
-        }
-        break;
+    // a strictly increasing timestamp: iOS drops a resend with the same sender, time and type
+    uint64_t ts = bc_clock_now_ms(&app->clock);
+    if(ts <= app->last_tx_ts) ts = app->last_tx_ts + 1;
+    app->last_tx_ts = ts;
+    size_t len = bc_frame_build(
+        BC_TYPE_MESSAGE, ts, app->ident.peer_id, (const uint8_t*)text, strlen(text),
+        app->ident.sign_sk, app->tx, sizeof(app->tx));
+    if(!len || !bc_profile_send(app->profile, app->tx, len)) {
+        add_line(app, "send failed");
+        return;
     }
-    case BC_TYPE_FRAGMENT:
-        if(f.payload_len >= 13) {
-            const uint8_t* p = f.payload;
-            add_line(
-                app, "FRAG %u/%u of %s", (p[8] << 8 | p[9]) + 1, p[10] << 8 | p[11],
-                bc_type_name(p[12]));
-        }
-        break;
-    default:
-        add_line(app, "%s from %s", bc_type_name(f.type), nick_of(app, f.sender));
-    }
+    add_line(app, "me: %s", text);
 }
 
 static void draw(Canvas* canvas, void* ctx) {
@@ -235,18 +320,27 @@ static void draw(Canvas* canvas, void* ctx) {
                                                              "off";
     char head[32];
     snprintf(head, sizeof(head), "bitchat %s", st);
-    canvas_draw_str(canvas, 0, 10, head);
+    canvas_draw_str(canvas, 0, 9, head);
     canvas_set_font(canvas, FontSecondary);
     // own short id, and whether the utc offset is known yet (needed before sending anything)
     snprintf(
         head, sizeof(head), "%02x%02x %s", app->ident.peer_id[0], app->ident.peer_id[1],
         app->clock.known ? "clk" : "clk?");
     canvas_draw_str_aligned(canvas, 128, 0, AlignRight, AlignTop, head);
+
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    for(uint8_t i = 0; i < LINES; i++) {
-        canvas_draw_str(canvas, 0, 21 + i * 10, app->lines[(app->line_next + i) % LINES]);
+    uint8_t shown = MIN(app->row_count, VISIBLE);
+    for(uint8_t i = 0; i < shown; i++) {
+        // newest row at the bottom, scroll moves the window back in time
+        uint8_t back = app->scroll + shown - i; // 1 = newest
+        canvas_draw_str(canvas, 0, 20 + i * 10, app->rows[(app->row_next + ROWS - back) % ROWS]);
     }
+    if(app->scroll) canvas_draw_str_aligned(canvas, 128, 12, AlignRight, AlignTop, "^");
     furi_mutex_release(app->mutex);
+
+    canvas_draw_line(canvas, 0, 53, 127, 53);
+    snprintf(head, sizeof(head), "< %s >", presets[app->preset]);
+    canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignBottom, head);
 }
 
 static void on_input(InputEvent* event, void* ctx) {
@@ -310,6 +404,14 @@ int32_t bitchat_main(void* p) {
             }
         }
         while(furi_message_queue_get(input, &ev, 0) == FuriStatusOk) {
+            if(ev.type != InputTypeShort && ev.type != InputTypeRepeat) continue;
+            furi_mutex_acquire(app->mutex, FuriWaitForever);
+            if(ev.key == InputKeyUp && app->scroll + VISIBLE < app->row_count) app->scroll++;
+            if(ev.key == InputKeyDown && app->scroll) app->scroll--;
+            furi_mutex_release(app->mutex);
+            if(ev.key == InputKeyLeft) app->preset = (app->preset + PRESETS - 1) % PRESETS;
+            if(ev.key == InputKeyRight) app->preset = (app->preset + 1) % PRESETS;
+            if(ev.type == InputTypeShort && ev.key == InputKeyOk) send_message(app, presets[app->preset]);
             if(ev.type == InputTypeShort && ev.key == InputKeyBack) run = false;
         }
         view_port_update(vp);

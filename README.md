@@ -26,7 +26,7 @@ Expects `../flipper-ble-scanner` next to this repo, already built (`./build.sh` 
 ./build.sh          # build app/bitchat.fap
 ./build.sh launch   # install to Apps > Bluetooth and start it
 cc -I app tools/adv_test.c -o /tmp/adv_test && /tmp/adv_test   # host check of the adv parser
-cc -I app -I tools app/proto.c app/lib/monocypher/*.c tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test   # wire format + crypto vs bitchat vectors
+cc -I app -I tools app/proto.c app/lib/monocypher/*.c app/lib/uzlib/*.c tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test   # wire format + crypto vs bitchat vectors
 ```
 
 Open bitchat on the iPhone and keep it in the foreground: in the background iOS moves service UUIDs

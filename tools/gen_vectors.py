@@ -50,12 +50,12 @@ def main():
     out.append("")
 
     out.append("typedef struct { const char* name; const char* wire; const char* relayed; const char* preimage;"
-               " const char* signature; } VecSigned;")
+               " const char* signature; const char* text; } VecSigned;")
     out.append("static const VecSigned vec_signed[] = {")
     for c in d["wirePayloadInterop"]["cases"]:
-        out.append("    {%s, %s, %s, %s, %s}," % (
+        out.append("    {%s, %s, %s, %s, %s, %s}," % (
             c_str(c["name"]), c_str(c["wireFrameHex"]), c_str(c["relayedWireFrameHex"]),
-            c_str(c["signingPreimageHex"]), c_str(c["signatureHex"])))
+            c_str(c["signingPreimageHex"]), c_str(c["signatureHex"]), c_str(c["payloadUTF8"])))
     out.append("};")
     out.append("")
 
