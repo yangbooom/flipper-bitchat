@@ -10,11 +10,11 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 | Milestone | State |
 |---|---|
 | 1. Radar: find phones advertising the bitchat service | done |
-| 2. Receive and decode public messages | |
-| 3. Announce: show up as a peer on the phone | |
-| 4. Send public messages | |
-| 5. Relay | |
-| 6. Private chats (Noise) | |
+| 2. Peripheral: advertise + GATT server, receive and decode frames from the phone | |
+| 3. Identity (X25519 + Ed25519 on SD) and UTC clock | |
+| 4. Announce: show up as a peer on the phone | |
+| 5. Send and receive public messages (fragments, inflate) | |
+| 6. Relay, private chats (Noise) | later |
 
 Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
