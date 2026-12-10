@@ -1,0 +1,59 @@
+#pragma once
+// bitchat wire format, decode side. pure C, no furi: tools/proto_test.c runs it on the host.
+// layout and rules: docs/PROTOCOL.md sections 1, 4, 5
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define BC_ID_LEN  8
+#define BC_KEY_LEN 32
+#define BC_SIG_LEN 64
+
+#define BC_FLAG_RECIPIENT  0x01
+#define BC_FLAG_SIGNATURE  0x02
+#define BC_FLAG_COMPRESSED 0x04
+#define BC_FLAG_ROUTE      0x08 // v2 only
+#define BC_FLAG_RSR        0x10
+
+#define BC_TYPE_ANNOUNCE      0x01
+#define BC_TYPE_MESSAGE       0x02
+#define BC_TYPE_LEAVE         0x03
+#define BC_TYPE_NOISE_HS      0x10
+#define BC_TYPE_NOISE_ENC     0x11
+#define BC_TYPE_FRAGMENT      0x20
+#define BC_TYPE_REQUEST_SYNC  0x21
+#define BC_TYPE_PREKEY_BUNDLE 0x24
+
+// points into the decoded buffer, valid as long as it is
+typedef struct {
+    uint8_t version;
+    uint8_t type;
+    uint8_t ttl;
+    uint8_t flags;
+    uint64_t timestamp; // ms since epoch, utc
+    const uint8_t* sender;
+    const uint8_t* recipient; // NULL when broadcast
+    uint8_t route_count;
+    const uint8_t* route; // route_count * 8 bytes
+    // compressed: deflate stream without the size prefix, original_size holds the inflated length
+    const uint8_t* payload;
+    uint32_t payload_len;
+    uint32_t original_size;
+    const uint8_t* signature; // NULL when unsigned
+    size_t frame_len; // unpadded length that was consumed
+} BcFrame;
+
+/** exact-length decode first, then one PKCS#7 unpad and retry, like the iOS decoder */
+bool bc_frame_decode(const uint8_t* buf, size_t len, BcFrame* out);
+
+typedef struct {
+    const uint8_t* nick;
+    uint8_t nick_len;
+    const uint8_t* noise_key; // x25519, 32 bytes
+    const uint8_t* signing_key; // ed25519, 32 bytes
+} BcAnnounce;
+
+/** TLV 01 nick, 02 noise key, 03 signing key are required, others skipped */
+bool bc_announce_parse(const uint8_t* payload, size_t len, BcAnnounce* out);
+
+const char* bc_type_name(uint8_t type);

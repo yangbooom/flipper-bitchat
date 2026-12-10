@@ -1,162 +1,251 @@
-// milestone 1: radar. scan for phones advertising the bitchat service uuid and list them.
+// milestone 2: be a bitchat peripheral, receive the phone's frames, decode and show them.
+// every frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging over the cli.
 #include <furi.h>
 #include <gui/gui.h>
 #include <input/input.h>
+#include <bt/bt_service/bt.h>
 #include <furi_hal_bt.h>
-#include <furi_ble/event_dispatcher.h>
+#include <furi_hal_rtc.h>
+#include <storage/storage.h>
 #include <string.h>
 
-#include "adv.h"
+#include "proto.h"
+#include "svc.h"
 
-#define TAG "bitchat"
-
-#define HCI_EVT_LE_META       0x3E
-#define HCI_SUBEVT_ADV_REPORT 0x02
-#define REPORT_FIXED_LEN      10 // event_type, addr_type, addr[6], data_len, rssi
-// 60ms interval, 30ms window, same duty as ble_scanner
-#define SCAN_INTERVAL 96
-#define SCAN_WINDOW   48
-#define MAX_PEERS     6
-#define PEER_TTL_MS   10000
+#define TAG        "bitchat"
+#define RX_DEPTH   4
+#define LINES      5
+#define LINE_LEN   40
+#define NICKS      8
+#define LOG_PATH   APP_DATA_PATH("rx.log")
+#define KEYS_PATH  APP_DATA_PATH(".bt.keys")
 
 typedef struct {
-    uint8_t addr[6];
-    int8_t rssi;
-    bool testnet;
-    uint32_t last_seen;
-} Peer;
+    BcSvcEventType type;
+    uint16_t len;
+    uint8_t data[BC_RX_MAX];
+} RxItem;
+
+typedef struct {
+    uint8_t id[BC_ID_LEN];
+    char nick[16];
+} Nick;
 
 typedef struct {
     FuriMutex* mutex;
-    Peer peers[MAX_PEERS];
-    size_t count;
-    uint32_t reports;
-} Radar;
+    FuriMessageQueue* rx;
+    uint32_t rx_dropped;
+    BtStatus bt_status;
+    uint16_t mtu;
+    bool subscribed;
+    char lines[LINES][LINE_LEN];
+    uint8_t line_next;
+    Nick nicks[NICKS];
+    uint8_t nick_next;
+    File* log;
+} App;
 
-static void radar_on_report(Radar* radar, const uint8_t* r) {
-    uint8_t data_len = r[8];
-    int net = bitchat_net(&r[9], data_len);
-    if(!net) return;
-    int8_t rssi = (int8_t)r[9 + data_len];
-
-    Peer* peer = NULL;
-    for(size_t i = 0; i < radar->count; i++) {
-        if(memcmp(radar->peers[i].addr, &r[2], 6) == 0) peer = &radar->peers[i];
-    }
-    if(!peer) {
-        // ponytail: drop new peers when full, the screen only fits a handful anyway
-        if(radar->count == MAX_PEERS) return;
-        peer = &radar->peers[radar->count++];
-        memcpy(peer->addr, &r[2], 6);
-        FURI_LOG_I(
-            TAG,
-            "peer %02X:%02X:%02X:%02X:%02X:%02X rssi %d %s",
-            r[7], r[6], r[5], r[4], r[3], r[2],
-            rssi,
-            net == 2 ? "testnet" : "mainnet");
-    }
-    peer->rssi = rssi;
-    peer->testnet = net == 2;
-    peer->last_seen = furi_get_tick();
+// ble event thread
+static void on_svc(BcSvcEventType type, const uint8_t* data, size_t len, void* ctx) {
+    App* app = ctx;
+    RxItem item = {.type = type, .len = len};
+    if(data) memcpy(item.data, data, MIN(len, sizeof(item.data)));
+    if(furi_message_queue_put(app->rx, &item, 0) != FuriStatusOk) app->rx_dropped++;
 }
 
-// ble event thread: keep it short
-static BleEventAckStatus radar_event(void* event, void* context) {
-    Radar* radar = context;
-    const uint8_t* p = event; // hci_uart_pckt: type, evt, plen, params
-    if(p[1] != HCI_EVT_LE_META || p[3] != HCI_SUBEVT_ADV_REPORT) return BleEventNotAck;
-    const uint8_t* end = &p[3] + p[2];
-    uint8_t n = p[4];
-    const uint8_t* r = &p[5];
-    if(furi_mutex_acquire(radar->mutex, 5) != FuriStatusOk) return BleEventAckFlowEnable;
-    for(uint8_t i = 0; i < n && r + REPORT_FIXED_LEN <= end; i++) {
-        size_t rlen = REPORT_FIXED_LEN + r[8];
-        if(r + rlen > end) break;
-        radar_on_report(radar, r);
-        r += rlen;
-    }
-    radar->reports++;
-    furi_mutex_release(radar->mutex);
-    return BleEventAckFlowEnable;
+static void on_bt_status(BtStatus status, void* ctx) {
+    App* app = ctx;
+    app->bt_status = status;
 }
 
-static void draw(Canvas* canvas, void* context) {
-    Radar* radar = context;
-    canvas_clear(canvas);
-    canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str(canvas, 0, 10, "bitchat radar");
-    canvas_set_font(canvas, FontSecondary);
+static void add_line(App* app, const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    vsnprintf(app->lines[app->line_next], LINE_LEN, fmt, args);
+    FURI_LOG_I(TAG, "%s", app->lines[app->line_next]);
+    app->line_next = (app->line_next + 1) % LINES;
+    furi_mutex_release(app->mutex);
+    va_end(args);
+}
 
-    if(furi_hal_bt_get_radio_stack() != FuriHalBtStackFull) {
-        canvas_draw_str(canvas, 0, 26, "Needs full BLE stack");
-        canvas_draw_str(canvas, 0, 38, "(patched Momentum)");
+static const char* nick_of(App* app, const uint8_t* id) {
+    for(size_t i = 0; i < NICKS; i++) {
+        if(app->nicks[i].nick[0] && memcmp(app->nicks[i].id, id, BC_ID_LEN) == 0) {
+            return app->nicks[i].nick;
+        }
+    }
+    static char hex[9]; // main thread only
+    snprintf(hex, sizeof(hex), "%02x%02x%02x%02x", id[0], id[1], id[2], id[3]);
+    return hex;
+}
+
+static void remember_nick(App* app, const uint8_t* id, const BcAnnounce* a) {
+    Nick* slot = NULL;
+    for(size_t i = 0; i < NICKS && !slot; i++) {
+        if(memcmp(app->nicks[i].id, id, BC_ID_LEN) == 0) slot = &app->nicks[i];
+    }
+    if(!slot) { // ponytail: round robin, 8 peers is plenty for one phone and its relays
+        slot = &app->nicks[app->nick_next];
+        app->nick_next = (app->nick_next + 1) % NICKS;
+    }
+    memcpy(slot->id, id, BC_ID_LEN);
+    size_t n = MIN(a->nick_len, sizeof(slot->nick) - 1);
+    memcpy(slot->nick, a->nick, n);
+    slot->nick[n] = 0;
+}
+
+static void log_frame(App* app, const uint8_t* data, size_t len) {
+    if(!app->log) return;
+    char hex[65];
+    FuriString* head = furi_string_alloc_printf("%lu ", furi_hal_rtc_get_timestamp());
+    storage_file_write(app->log, furi_string_get_cstr(head), furi_string_size(head));
+    furi_string_free(head);
+    for(size_t i = 0; i < len; i += 32) {
+        size_t n = MIN(32u, len - i);
+        for(size_t j = 0; j < n; j++) snprintf(&hex[j * 2], 3, "%02x", data[i + j]);
+        storage_file_write(app->log, hex, n * 2);
+    }
+    storage_file_write(app->log, "\n", 1);
+}
+
+static void handle_frame(App* app, const uint8_t* data, size_t len) {
+    log_frame(app, data, len);
+    BcFrame f;
+    if(!bc_frame_decode(data, len, &f)) {
+        add_line(app, "?? undecodable %u B", (unsigned)len);
         return;
     }
-
-    char line[40];
-    furi_mutex_acquire(radar->mutex, FuriWaitForever);
-    uint32_t now = furi_get_tick();
-    uint8_t y = 22;
-    size_t shown = 0;
-    for(size_t i = 0; i < radar->count; i++) {
-        const Peer* p = &radar->peers[i];
-        if(now - p->last_seen > furi_ms_to_ticks(PEER_TTL_MS)) continue;
-        snprintf(
-            line, sizeof(line), "%02X:%02X:%02X  %ddBm%s",
-            p->addr[2], p->addr[1], p->addr[0], p->rssi, p->testnet ? " test" : "");
-        canvas_draw_str(canvas, 0, y, line);
-        y += 10;
-        shown++;
+    switch(f.type) {
+    case BC_TYPE_ANNOUNCE: {
+        BcAnnounce a;
+        if(f.flags & BC_FLAG_COMPRESSED) {
+            add_line(app, "ANN compressed (todo)");
+        } else if(bc_announce_parse(f.payload, f.payload_len, &a)) {
+            remember_nick(app, f.sender, &a);
+            add_line(app, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
+        } else {
+            add_line(app, "ANN bad tlv");
+        }
+        break;
     }
-    snprintf(line, sizeof(line), "peers %u  reports %lu", (unsigned)shown, radar->reports);
-    furi_mutex_release(radar->mutex);
-    if(!shown) canvas_draw_str(canvas, 0, 30, "open bitchat on the phone");
-    canvas_draw_str(canvas, 0, 63, line);
+    case BC_TYPE_MESSAGE:
+        if(f.flags & BC_FLAG_COMPRESSED) {
+            add_line(app, "%s: (deflate %luB)", nick_of(app, f.sender), f.original_size);
+        } else {
+            add_line(
+                app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 30u), f.payload);
+        }
+        break;
+    case BC_TYPE_FRAGMENT:
+        if(f.payload_len >= 13) {
+            const uint8_t* p = f.payload;
+            add_line(
+                app, "FRAG %u/%u of %s", (p[8] << 8 | p[9]) + 1, p[10] << 8 | p[11],
+                bc_type_name(p[12]));
+        }
+        break;
+    default:
+        add_line(app, "%s from %s", bc_type_name(f.type), nick_of(app, f.sender));
+    }
 }
 
-static void input(InputEvent* event, void* context) {
-    furi_message_queue_put(context, event, FuriWaitForever);
+static void draw(Canvas* canvas, void* ctx) {
+    App* app = ctx;
+    canvas_clear(canvas);
+    canvas_set_font(canvas, FontPrimary);
+    const char* st = app->bt_status == BtStatusConnected   ? (app->subscribed ? "linked" : "conn") :
+                     app->bt_status == BtStatusAdvertising ? "adv" :
+                                                             "off";
+    char head[32];
+    snprintf(head, sizeof(head), "bitchat %s", st);
+    canvas_draw_str(canvas, 0, 10, head);
+    canvas_set_font(canvas, FontSecondary);
+    if(app->mtu) {
+        snprintf(head, sizeof(head), "mtu %u", app->mtu);
+        canvas_draw_str_aligned(canvas, 128, 0, AlignRight, AlignTop, head);
+    }
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    for(uint8_t i = 0; i < LINES; i++) {
+        canvas_draw_str(canvas, 0, 21 + i * 10, app->lines[(app->line_next + i) % LINES]);
+    }
+    furi_mutex_release(app->mutex);
+}
+
+static void on_input(InputEvent* event, void* ctx) {
+    furi_message_queue_put(ctx, event, FuriWaitForever);
 }
 
 int32_t bitchat_main(void* p) {
     UNUSED(p);
-    Radar* radar = malloc(sizeof(Radar)); // zeroed by furi malloc
-    radar->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
-    FuriMessageQueue* queue = furi_message_queue_alloc(8, sizeof(InputEvent));
+    App* app = malloc(sizeof(App)); // zeroed by furi malloc
+    app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    app->rx = furi_message_queue_alloc(RX_DEPTH, sizeof(RxItem));
+    FuriMessageQueue* input = furi_message_queue_alloc(8, sizeof(InputEvent));
+
+    Storage* storage = furi_record_open(RECORD_STORAGE);
+    app->log = storage_file_alloc(storage);
+    if(!storage_file_open(app->log, LOG_PATH, FSAM_WRITE, FSOM_OPEN_APPEND)) {
+        storage_file_free(app->log);
+        app->log = NULL;
+    }
 
     ViewPort* vp = view_port_alloc();
-    view_port_draw_callback_set(vp, draw, radar);
-    view_port_input_callback_set(vp, input, queue);
+    view_port_draw_callback_set(vp, draw, app);
+    view_port_input_callback_set(vp, on_input, input);
     Gui* gui = furi_record_open(RECORD_GUI);
     gui_add_view_port(gui, vp, GuiLayerFullscreen);
 
-    GapSvcEventHandler* handler = NULL;
-    bool scanning = false;
-    if(furi_hal_bt_get_radio_stack() == FuriHalBtStackFull) {
-        handler = ble_event_dispatcher_register_svc_handler(radar_event, radar);
-        uint8_t status = furi_hal_bt_start_scan(SCAN_INTERVAL, SCAN_WINDOW, true);
-        scanning = status == 0;
-        FURI_LOG_I(TAG, "scan start status 0x%02X", status);
-    }
+    Bt* bt = furi_record_open(RECORD_BT);
+    bt_disconnect(bt);
+    furi_delay_ms(200); // let core2 flush its nvm, as the hid app does
+    bt_keys_storage_set_storage_path(bt, KEYS_PATH);
+    BcProfileParams params = {.callback = on_svc, .context = app};
+    FuriHalBleProfileBase* profile = bt_profile_start(bt, bc_profile, &params);
+    furi_check(profile);
+    furi_hal_bt_start_advertising();
+    bt_set_status_changed_callback(bt, on_bt_status, app);
+    add_line(app, "waiting for phone");
 
+    RxItem* item = malloc(sizeof(RxItem));
     InputEvent ev;
     for(bool run = true; run;) {
-        if(furi_message_queue_get(queue, &ev, 500) == FuriStatusOk) {
+        if(furi_message_queue_get(app->rx, item, 100) == FuriStatusOk) {
+            if(item->type == BcSvcEventFrame) {
+                handle_frame(app, item->data, item->len);
+            } else if(item->type == BcSvcEventSubscribed) {
+                app->subscribed = item->len;
+                add_line(app, item->len ? "phone subscribed" : "phone unsubscribed");
+            } else if(item->type == BcSvcEventMtu) {
+                app->mtu = item->len;
+            }
+        }
+        while(furi_message_queue_get(input, &ev, 0) == FuriStatusOk) {
             if(ev.type == InputTypeShort && ev.key == InputKeyBack) run = false;
         }
-        view_port_update(vp); // redraw twice a second to age out peers
+        view_port_update(vp);
     }
 
-    if(scanning) furi_hal_bt_stop_scan();
-    if(handler) {
-        furi_delay_ms(100); // let queued reports drain, dispatcher list is not locked
-        ble_event_dispatcher_unregister_svc_handler(handler);
-    }
+    bt_set_status_changed_callback(bt, NULL, NULL);
+    bt_disconnect(bt);
+    furi_delay_ms(200);
+    bt_keys_storage_set_default_path(bt);
+    furi_check(bt_profile_restore_default(bt));
+    furi_record_close(RECORD_BT);
+
     gui_remove_view_port(gui, vp);
     furi_record_close(RECORD_GUI);
     view_port_free(vp);
-    furi_message_queue_free(queue);
-    furi_mutex_free(radar->mutex);
-    free(radar);
+    if(app->log) {
+        storage_file_close(app->log);
+        storage_file_free(app->log);
+    }
+    furi_record_close(RECORD_STORAGE);
+    if(app->rx_dropped) FURI_LOG_W(TAG, "dropped %lu rx events", app->rx_dropped);
+    free(item);
+    furi_message_queue_free(input);
+    furi_message_queue_free(app->rx);
+    furi_mutex_free(app->mutex);
+    free(app);
     return 0;
 }
