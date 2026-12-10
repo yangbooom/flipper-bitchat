@@ -42,15 +42,19 @@ typedef struct {
     uint8_t line_next;
     Nick nicks[NICKS];
     uint8_t nick_next;
-    File* log;
+    Storage* storage;
+    // filled on the ble event thread (its stack is 1280 B, too small for an RxItem); the queue copies it
+    RxItem* ble_item;
 } App;
 
 // ble event thread
 static void on_svc(BcSvcEventType type, const uint8_t* data, size_t len, void* ctx) {
     App* app = ctx;
-    RxItem item = {.type = type, .len = len};
-    if(data) memcpy(item.data, data, MIN(len, sizeof(item.data)));
-    if(furi_message_queue_put(app->rx, &item, 0) != FuriStatusOk) app->rx_dropped++;
+    RxItem* item = app->ble_item;
+    item->type = type;
+    item->len = len;
+    if(data) memcpy(item->data, data, MIN(len, sizeof(item->data)));
+    if(furi_message_queue_put(app->rx, item, 0) != FuriStatusOk) app->rx_dropped++;
 }
 
 static void on_bt_status(BtStatus status, void* ctx) {
@@ -97,18 +101,22 @@ static void remember_nick(App* app, const uint8_t* id, const BcAnnounce* a) {
     slot->nick[n + 1] = 0;
 }
 
+// open, append, close per frame: survives a crash and never holds the file while the cli reads it
 static void log_frame(App* app, const uint8_t* data, size_t len) {
-    if(!app->log) return;
-    char hex[65];
-    FuriString* head = furi_string_alloc_printf("%lu ", furi_hal_rtc_get_timestamp());
-    storage_file_write(app->log, furi_string_get_cstr(head), furi_string_size(head));
-    furi_string_free(head);
-    for(size_t i = 0; i < len; i += 32) {
-        size_t n = MIN(32u, len - i);
-        for(size_t j = 0; j < n; j++) snprintf(&hex[j * 2], 3, "%02x", data[i + j]);
-        storage_file_write(app->log, hex, n * 2);
+    File* log = storage_file_alloc(app->storage);
+    if(storage_file_open(log, LOG_PATH, FSAM_WRITE, FSOM_OPEN_APPEND)) {
+        char hex[65];
+        int n = snprintf(hex, sizeof(hex), "%lu ", furi_hal_rtc_get_timestamp());
+        storage_file_write(log, hex, n);
+        for(size_t i = 0; i < len; i += 32) {
+            size_t chunk = MIN(32u, len - i);
+            for(size_t j = 0; j < chunk; j++) snprintf(&hex[j * 2], 3, "%02x", data[i + j]);
+            storage_file_write(log, hex, chunk * 2);
+        }
+        storage_file_write(log, "\n", 1);
     }
-    storage_file_write(app->log, "\n", 1);
+    storage_file_close(log);
+    storage_file_free(log);
 }
 
 static void handle_frame(App* app, const uint8_t* data, size_t len) {
@@ -187,12 +195,8 @@ int32_t bitchat_main(void* p) {
     app->rx = furi_message_queue_alloc(RX_DEPTH, sizeof(RxItem));
     FuriMessageQueue* input = furi_message_queue_alloc(8, sizeof(InputEvent));
 
-    Storage* storage = furi_record_open(RECORD_STORAGE);
-    app->log = storage_file_alloc(storage);
-    if(!storage_file_open(app->log, LOG_PATH, FSAM_WRITE, FSOM_OPEN_APPEND)) {
-        storage_file_free(app->log);
-        app->log = NULL;
-    }
+    app->ble_item = malloc(sizeof(RxItem));
+    app->storage = furi_record_open(RECORD_STORAGE);
 
     ViewPort* vp = view_port_alloc();
     view_port_draw_callback_set(vp, draw, app);
@@ -240,13 +244,10 @@ int32_t bitchat_main(void* p) {
     gui_remove_view_port(gui, vp);
     furi_record_close(RECORD_GUI);
     view_port_free(vp);
-    if(app->log) {
-        storage_file_close(app->log);
-        storage_file_free(app->log);
-    }
     furi_record_close(RECORD_STORAGE);
     if(app->rx_dropped) FURI_LOG_W(TAG, "dropped %lu rx events", app->rx_dropped);
     free(item);
+    free(app->ble_item);
     furi_message_queue_free(input);
     furi_message_queue_free(app->rx);
     furi_mutex_free(app->mutex);

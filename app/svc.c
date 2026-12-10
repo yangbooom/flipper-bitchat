@@ -115,12 +115,8 @@ static void bc_profile_gap_config(GapConfig* config, FuriHalBleProfileParams par
     // own mac so iOS does not reuse its cached gatt table of the stock Flipper profile
     memcpy(config->mac_address, furi_hal_version_get_ble_mac(), sizeof(config->mac_address));
     config->mac_address[2] += 2;
-    // flags 3 + uuid128 18 + name: legacy adv holds 31, so 8 chars of name at most
-    snprintf(
-        config->adv_name,
-        sizeof(config->adv_name),
-        "%cbitchat",
-        furi_hal_version_get_ble_local_device_name_ptr()[0]);
+    // no name: flags + uuid128 already fill the 31-byte legacy adv, and with "bitchat" added
+    // set_discoverable failed with 0x92. iOS does not need one (PROTOCOL.md 8)
     config->conn_param.conn_int_min = 0x06; // 7.5 ms, same as the stock profiles
     config->conn_param.conn_int_max = 0x24; // 45 ms
 }
