@@ -83,9 +83,11 @@ int main(void) {
     // another peer gets the free slot, then the table is full: a working session is never evicted
     BcDm* b = bc_dm_slot(slots, 2, wrong, true);
     assert(b == &slots[1]);
-    b->state = BcDmWaitMsg3;
+    b->state = BcDmWaitMsg2;
     uint8_t third[8] = {2};
-    assert(bc_dm_slot(slots, 2, third, true) == b); // a stale handshake is
+    assert(bc_dm_slot(slots, 2, third, true) == NULL); // not a handshake we started
+    b->state = BcDmWaitMsg3;
+    assert(bc_dm_slot(slots, 2, third, true) == b); // their unfinished one is
     b->ready = true;
     uint8_t fourth[8] = {3};
     assert(bc_dm_slot(slots, 2, fourth, true) == NULL);

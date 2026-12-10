@@ -29,8 +29,8 @@ typedef struct {
     uint64_t rx_seen; // bit i: nonce rx_top - 1 - i was received
 } BcDm;
 
-/** the slot of peer, or with create a free one (else one whose handshake never completed).
- * NULL when none: a peer with keys is never evicted */
+/** the slot of peer, or with create a free one (else one where their handshake never completed).
+ * NULL when none: a peer with keys, or a handshake we started, is never evicted */
 BcDm* bc_dm_slot(BcDm* dms, size_t n, const uint8_t peer[BC_ID_LEN], bool create);
 
 /** starts a handshake to peer as initiator: msg1 (32 B) to out. returns its length, 0 on failure */

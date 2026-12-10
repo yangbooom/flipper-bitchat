@@ -311,6 +311,10 @@ static void send_dm_now(App* app, BcDm* dm, const char* text) {
 
 // PROTOCOL.md 12: XX either way round; a slot per peer, a working one is never taken over
 static void handle_handshake(App* app, const BcFrame* f) {
+    if(!find_nick(app, f->sender)) { // iOS announces before it handshakes; strangers get no slot
+        FURI_LOG_D(TAG, "handshake from an unannounced peer");
+        return;
+    }
     BcDm* dm = bc_dm_slot(app->dm, DM_SLOTS, f->sender, f->payload_len == 32);
     if(!dm) {
         add_line(app, "DM from %s refused: busy", nick_of(app, f->sender));

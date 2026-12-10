@@ -10,7 +10,8 @@ BcDm* bc_dm_slot(BcDm* dms, size_t n, const uint8_t peer[BC_ID_LEN], bool create
         bool used = d->ready || d->state != BcDmNone;
         if(used && memcmp(d->peer, peer, BC_ID_LEN) == 0) return d;
         if(!used && !free_slot) free_slot = d;
-        if(used && !d->ready && !stale) stale = d;
+        // only their unfinished handshake: ours (WaitMsg2) carries a message the user wrote
+        if(used && !d->ready && d->state == BcDmWaitMsg3 && !stale) stale = d;
     }
     if(!create) return NULL;
     BcDm* d = free_slot ? free_slot : stale;
