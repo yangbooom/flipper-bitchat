@@ -105,11 +105,13 @@ void bc_clock_load(Storage* storage, BcClock* clock) {
 }
 
 void bc_clock_learn(Storage* storage, BcClock* clock, uint64_t frame_ts_ms) {
-    int32_t offset = (int32_t)((int64_t)(frame_ts_ms / 1000) - furi_hal_rtc_get_timestamp());
+    int64_t delta = (int64_t)(frame_ts_ms / 1000) - (int64_t)furi_hal_rtc_get_timestamp();
+    if(delta < -31536000 || delta > 31536000) return; // over a year off: not a clock we can use
+    int32_t offset = (int32_t)delta;
     int32_t drift = offset - clock->offset_s;
     if(clock->known && drift > -10 && drift < 10) return;
-    // ponytail: trusts the newest frame, even a relayed one. its sender's clock is within the
-    // phone's 120 s window or the phone would not have relayed it
+    // ponytail: trusts the newest verified frame. a replayed old signed frame can pull the clock
+    // back until the next live one; check it against the last accepted timestamp if that matters
     clock->offset_s = offset;
     clock->known = true;
     File* file = storage_file_alloc(storage);

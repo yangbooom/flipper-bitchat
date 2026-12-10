@@ -17,7 +17,7 @@
 #define RX_DEPTH   4
 #define LINES      5
 #define LINE_LEN   40
-#define NICKS      8
+#define NICKS      16
 #define LOG_PATH   APP_DATA_PATH("rx.log")
 #define KEYS_PATH  APP_DATA_PATH(".bt.keys")
 
@@ -43,7 +43,6 @@ typedef struct {
     char lines[LINES][LINE_LEN];
     uint8_t line_next;
     Nick nicks[NICKS];
-    uint8_t nick_next;
     Storage* storage;
     BcIdentity ident;
     BcClock clock;
@@ -107,19 +106,25 @@ static const char* check_announce(App* app, const uint8_t* raw, const BcFrame* f
     return NULL;
 }
 
-static void remember_nick(App* app, const uint8_t* id, const BcAnnounce* a) {
+// pins are never evicted during a run: a new peer could otherwise push one out and re-pin its id
+// with another key. a full table refuses new peers instead
+static bool remember_nick(App* app, const uint8_t* id, const BcAnnounce* a) {
     Nick* slot = find_nick(app, id);
-    if(!slot) { // ponytail: round robin, 8 peers is plenty for one phone and its relays
-        slot = &app->nicks[app->nick_next];
-        app->nick_next = (app->nick_next + 1) % NICKS;
-        // ponytail: pins live in ram, an evicted or restarted peer is pinned again on its next
-        // announce. persist them if spoofing across restarts ever matters
+    for(size_t i = 0; i < NICKS && !slot; i++) {
+        if(!app->nicks[i].nick[0]) slot = &app->nicks[i];
+    }
+    if(!slot) return false;
+    if(!slot->nick[0]) {
+        // ponytail: pins live in ram, a restart pins each peer again on its next announce.
+        // persist them if spoofing across restarts ever matters
         memcpy(slot->key, a->signing_key, BC_KEY_LEN);
     }
     memcpy(slot->id, id, BC_ID_LEN);
     size_t n = MIN(a->nick_len, sizeof(slot->nick) - 1);
     memcpy(slot->nick, a->nick, n);
     slot->nick[n] = 0;
+    if(!slot->nick[0]) slot->nick[0] = '?'; // an empty nick would read as a free slot
+    return true;
 }
 
 // open, append, close per frame: survives a crash and never holds the file while the cli reads it
@@ -148,7 +153,6 @@ static void handle_frame(App* app, const uint8_t* data, size_t len) {
         return;
     }
     if(memcmp(f.sender, app->ident.peer_id, BC_ID_LEN) == 0) return; // our own, relayed back
-    bc_clock_learn(app->storage, &app->clock, f.timestamp);
     switch(f.type) {
     case BC_TYPE_ANNOUNCE: {
         BcAnnounce a;
@@ -158,8 +162,11 @@ static void handle_frame(App* app, const uint8_t* data, size_t len) {
             const char* err = check_announce(app, data, &f, &a);
             if(err) {
                 add_line(app, "ANN rejected: %s", err);
+            } else if(!remember_nick(app, f.sender, &a)) {
+                add_line(app, "ANN ignored: peer table full");
             } else {
-                remember_nick(app, f.sender, &a);
+                // the clock is learnt only from verified frames
+                bc_clock_learn(app->storage, &app->clock, f.timestamp);
                 add_line(app, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
             }
         } else {
@@ -171,8 +178,11 @@ static void handle_frame(App* app, const uint8_t* data, size_t len) {
         Nick* from = find_nick(app, f.sender);
         if(!from || !bc_frame_verify(data, &f, from->key)) {
             // iOS drops these; show them marked so spoofing stays visible while debugging
-            add_line(app, "~%s (unverified)", nick_of(app, f.sender));
-        } else if(f.flags & BC_FLAG_COMPRESSED) {
+            add_line(app, "%s (unverified)", nick_of(app, f.sender));
+            break;
+        }
+        bc_clock_learn(app->storage, &app->clock, f.timestamp);
+        if(f.flags & BC_FLAG_COMPRESSED) {
             add_line(app, "%s: (deflate %luB)", nick_of(app, f.sender), f.original_size);
         } else {
             add_line(
