@@ -1,1 +1,3 @@
 build/
+# real captures identify the devices they came from: local only
+captures/
