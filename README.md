@@ -19,6 +19,31 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 
 Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+## Controls
+
+| Key | Chat screen |
+|---|---|
+| Up / Down | Scroll the history |
+| Left / Right | Pick a preset message |
+| OK | Write a public message, with the preset as the default text |
+| Long OK | Pick a peer, then write a private message to it |
+| Back | Quit |
+
+On the keyboard:
+- To send the preset as it is, push OK: the cursor starts on Enter.
+- To type your own text, type over the preset. The keyboard has no space key: type `_` and it is sent as a space.
+- Back returns to the chat without sending.
+
+What the chat shows:
+- `nick: text`: a public message. `nick (unverified)`: a message without a valid signature from a peer whose announce was seen; its text is not shown.
+- `[DM] nick: text`: a private message to you. `[DM] me > nick: text`: one you sent. `[DM] delivered` / `[DM] read`: acks from the other side.
+- `DM: connecting to nick`: there was no session with that peer, so the Flipper started a handshake. The message goes out when the handshake completes, or `nick did not answer` shows after 10 s.
+
+Limits:
+- Only ASCII shows; other characters show as `?`.
+- Public messages: 5 at once, then 1 every 10 s, and the same text at most twice in 10 minutes. These limits match iOS, which hides messages over its own spam limits.
+- Private messages: at most 255 bytes. They are not stored, and sessions end when the app quits.
+
 ## Build
 
 Expects `../flipper-ble-scanner` next to this repo, already built (`./build.sh` there).
