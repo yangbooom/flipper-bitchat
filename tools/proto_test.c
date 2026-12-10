@@ -1,11 +1,21 @@
-// host check for app/proto.c against bitchat's official vectors (tools/vectors.h).
-// cc -Wall -Wextra -fsanitize=address,undefined -I app app/proto.c tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test
+// host check for app/proto.c against bitchat's official vectors (tools/vectors.h), plus, when given,
+// a local capture of real frames (rx.log lines; never committed: it identifies real devices):
+// cc -Wall -Wextra -fsanitize=address,undefined -I app -I tools app/proto.c app/lib/monocypher/*.c \
+//   tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test [captures/rx.log]
+#include <CommonCrypto/CommonDigest.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "proto.h"
 #include "vectors.h"
+#include "lib/monocypher/monocypher-ed25519.h"
+
+#define BUF 4096
+
+void bc_sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+    CC_SHA256(data, (CC_LONG)len, out);
+}
 
 static size_t unhex(const char* s, uint8_t* out) {
     size_t n = strlen(s) / 2;
@@ -14,7 +24,7 @@ static size_t unhex(const char* s, uint8_t* out) {
 }
 
 static bool eq_hex(const uint8_t* p, size_t len, const char* hex) {
-    uint8_t buf[512];
+    uint8_t buf[BUF];
     return unhex(hex, buf) == len && memcmp(p, buf, len) == 0;
 }
 
@@ -87,10 +97,98 @@ static void fragments(void) {
     puts("fragmentation layout ok");
 }
 
-int main(void) {
+static void keys(void) {
+    uint8_t pub[32], id[8], seed[32], sk[64], epub[32];
+    unhex(vec_peer_pub, pub);
+    bc_peer_id(pub, id);
+    assert(eq_hex(id, 8, vec_peer_id));
+    // the 42.. seed must derive the vector key: proves SHA-512 Ed25519, not Monocypher's BLAKE2b default
+    unhex(vec_signing_seed, seed);
+    crypto_ed25519_key_pair(sk, epub, seed);
+    assert(eq_hex(epub, 32, vec_signing_pub));
+    uint8_t msg[3] = {1, 2, 3}, sig[64];
+    crypto_ed25519_sign(sig, sk, msg, sizeof(msg));
+    assert(crypto_ed25519_check(sig, epub, msg, sizeof(msg)) == 0);
+    puts("peer id, ed25519 key derivation, sign/verify ok");
+}
+
+static void signing(void) {
+    static uint8_t in[BUF], out[BUF];
+    for(size_t i = 0; i < sizeof(vec_signing_blocks) / sizeof(vec_signing_blocks[0]); i++) {
+        size_t n = vec_signing_blocks[i].in, target = vec_signing_blocks[i].target;
+        size_t want = (target - n >= 1 && target - n <= 255) ? target : n;
+        assert(bc_signing_preimage(in, n, out, sizeof(out)) == want);
+    }
+    uint8_t pub[32];
+    unhex(vec_signing_pub, pub);
+    for(size_t i = 0; i < sizeof(vec_signed) / sizeof(vec_signed[0]); i++) {
+        const VecSigned* v = &vec_signed[i];
+        const char* forms[2] = {v->wire, v->relayed};
+        for(int k = 0; k < 2; k++) {
+            size_t len = unhex(forms[k], in);
+            BcFrame f;
+            assert(bc_frame_decode(in, len, &f) && f.signature);
+            size_t plen = bc_signing_preimage(in, f.frame_len - BC_SIG_LEN, out, sizeof(out));
+            assert(eq_hex(out, plen, v->preimage));
+            assert(eq_hex(f.signature, BC_SIG_LEN, v->signature));
+            assert(bc_frame_verify(in, &f, pub));
+            in[f.frame_len - BC_SIG_LEN - 1] ^= 1; // last payload byte
+            assert(!bc_frame_verify(in, &f, pub));
+        }
+        printf("signed %s ok\n", v->name);
+    }
+}
+
+// every announce verifies against its own key with a matching peer id, every message against
+// the key its sender announced
+static void captures(const char* path) {
+    FILE* fp = fopen(path, "r");
+    assert(fp);
+    static char line[BUF * 2 + 32];
+    static uint8_t raw[BUF];
+    uint8_t ids[8][8], keys[8][32];
+    size_t known = 0, ann = 0, msg = 0;
+    while(fgets(line, sizeof(line), fp)) {
+        char* hex = strchr(line, ' ');
+        assert(hex);
+        hex[1 + strcspn(hex + 1, "\r\n")] = 0;
+        size_t len = unhex(hex + 1, raw);
+        BcFrame f;
+        assert(bc_frame_decode(raw, len, &f));
+        if(f.type == BC_TYPE_ANNOUNCE) {
+            BcAnnounce a;
+            uint8_t id[8];
+            assert(bc_announce_parse(f.payload, f.payload_len, &a));
+            bc_peer_id(a.noise_key, id);
+            assert(memcmp(id, f.sender, 8) == 0);
+            assert(bc_frame_verify(raw, &f, a.signing_key));
+            size_t k = 0;
+            while(k < known && memcmp(ids[k], f.sender, 8) != 0) k++;
+            if(k == known) {
+                assert(known < 8);
+                memcpy(ids[known], f.sender, 8);
+                memcpy(keys[known++], a.signing_key, 32);
+            }
+            ann++;
+        } else if(f.type == BC_TYPE_MESSAGE) {
+            size_t k = 0;
+            while(k < known && memcmp(ids[k], f.sender, 8) != 0) k++;
+            assert(k < known && bc_frame_verify(raw, &f, keys[k]));
+            msg++;
+        }
+    }
+    fclose(fp);
+    assert(ann && msg);
+    printf("captures: %zu announces, %zu messages from %zu peers verified\n", ann, msg, known);
+}
+
+int main(int argc, char** argv) {
     frames();
     announces();
     fragments();
+    keys();
+    signing();
+    if(argc > 1) captures(argv[1]);
     puts("proto_test ok");
     return 0;
 }

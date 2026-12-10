@@ -57,3 +57,19 @@ typedef struct {
 bool bc_announce_parse(const uint8_t* payload, size_t len, BcAnnounce* out);
 
 const char* bc_type_name(uint8_t type);
+
+// ---- crypto (PROTOCOL.md 2, 3) ----
+
+/** per platform: mbedtls on the Flipper (crypto_flipper.c), CommonCrypto in host tests */
+void bc_sha256(const uint8_t* data, size_t len, uint8_t out[32]);
+
+/** peerID = SHA-256(noise static public key)[0..8] */
+void bc_peer_id(const uint8_t noise_pub[BC_KEY_LEN], uint8_t out[BC_ID_LEN]);
+
+/** signing preimage from an unsigned encoding (or a frame cut before its signature):
+ * TTL zeroed, signature and RSR flags cleared, padded with the legacy signing block rule.
+ * returns its length, 0 when cap is too small */
+size_t bc_signing_preimage(const uint8_t* unsigned_enc, size_t n, uint8_t* out, size_t cap);
+
+/** verifies a decoded frame's Ed25519 signature against key. raw: the bytes it was decoded from */
+bool bc_frame_verify(const uint8_t* raw, const BcFrame* f, const uint8_t key[BC_KEY_LEN]);

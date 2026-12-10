@@ -9,6 +9,7 @@
 #include <storage/storage.h>
 #include <string.h>
 
+#include "ident.h"
 #include "proto.h"
 #include "svc.h"
 
@@ -28,6 +29,7 @@ typedef struct {
 
 typedef struct {
     uint8_t id[BC_ID_LEN];
+    uint8_t key[BC_KEY_LEN]; // ed25519, pinned on the first verified announce
     char nick[16];
 } Nick;
 
@@ -43,6 +45,8 @@ typedef struct {
     Nick nicks[NICKS];
     uint8_t nick_next;
     Storage* storage;
+    BcIdentity ident;
+    BcClock clock;
     // filled on the ble event thread (its stack is 1280 B, too small for an RxItem); the queue copies it
     RxItem* ble_item;
 } App;
@@ -73,32 +77,49 @@ static void add_line(App* app, const char* fmt, ...) {
     va_end(args);
 }
 
-static const char* nick_of(App* app, const uint8_t* id) {
+static Nick* find_nick(App* app, const uint8_t* id) {
     for(size_t i = 0; i < NICKS; i++) {
         if(app->nicks[i].nick[0] && memcmp(app->nicks[i].id, id, BC_ID_LEN) == 0) {
-            return app->nicks[i].nick;
+            return &app->nicks[i];
         }
     }
-    static char hex[9]; // main thread only
-    snprintf(hex, sizeof(hex), "%02x%02x%02x%02x", id[0], id[1], id[2], id[3]);
+    return NULL;
+}
+
+// "~" + short id: a sender we have no verified announce for
+static const char* nick_of(App* app, const uint8_t* id) {
+    Nick* n = find_nick(app, id);
+    if(n) return n->nick;
+    static char hex[10]; // main thread only
+    snprintf(hex, sizeof(hex), "~%02x%02x%02x%02x", id[0], id[1], id[2], id[3]);
     return hex;
 }
 
+// PROTOCOL.md 2, 3: peer id must match the noise key, the announce must verify against its own
+// signing key, and that key stays pinned to the peer id, as iOS does
+static const char* check_announce(App* app, const uint8_t* raw, const BcFrame* f, const BcAnnounce* a) {
+    uint8_t id[BC_ID_LEN];
+    bc_peer_id(a->noise_key, id);
+    if(memcmp(id, f->sender, BC_ID_LEN) != 0) return "peer id mismatch";
+    if(!bc_frame_verify(raw, f, a->signing_key)) return "bad signature";
+    Nick* known = find_nick(app, f->sender);
+    if(known && memcmp(known->key, a->signing_key, BC_KEY_LEN) != 0) return "signing key changed";
+    return NULL;
+}
+
 static void remember_nick(App* app, const uint8_t* id, const BcAnnounce* a) {
-    Nick* slot = NULL;
-    for(size_t i = 0; i < NICKS && !slot; i++) {
-        if(memcmp(app->nicks[i].id, id, BC_ID_LEN) == 0) slot = &app->nicks[i];
-    }
+    Nick* slot = find_nick(app, id);
     if(!slot) { // ponytail: round robin, 8 peers is plenty for one phone and its relays
         slot = &app->nicks[app->nick_next];
         app->nick_next = (app->nick_next + 1) % NICKS;
+        // ponytail: pins live in ram, an evicted or restarted peer is pinned again on its next
+        // announce. persist them if spoofing across restarts ever matters
+        memcpy(slot->key, a->signing_key, BC_KEY_LEN);
     }
     memcpy(slot->id, id, BC_ID_LEN);
-    // "~" marks a nick taken from an unverified announce
-    slot->nick[0] = '~';
-    size_t n = MIN(a->nick_len, sizeof(slot->nick) - 2);
-    memcpy(&slot->nick[1], a->nick, n);
-    slot->nick[n + 1] = 0;
+    size_t n = MIN(a->nick_len, sizeof(slot->nick) - 1);
+    memcpy(slot->nick, a->nick, n);
+    slot->nick[n] = 0;
 }
 
 // open, append, close per frame: survives a crash and never holds the file while the cli reads it
@@ -126,29 +147,39 @@ static void handle_frame(App* app, const uint8_t* data, size_t len) {
         add_line(app, "?? undecodable %u B", (unsigned)len);
         return;
     }
+    if(memcmp(f.sender, app->ident.peer_id, BC_ID_LEN) == 0) return; // our own, relayed back
+    bc_clock_learn(app->storage, &app->clock, f.timestamp);
     switch(f.type) {
     case BC_TYPE_ANNOUNCE: {
         BcAnnounce a;
         if(f.flags & BC_FLAG_COMPRESSED) {
             add_line(app, "ANN compressed (todo)");
         } else if(bc_announce_parse(f.payload, f.payload_len, &a)) {
-            // ponytail: unverified, anyone nearby can claim any nick. milestone 3 adds SHA-256
-            // (peerID == sha256(noise key)[0..8]) and Ed25519 verify with first-key pinning, like iOS
-            remember_nick(app, f.sender, &a);
-            add_line(app, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
+            const char* err = check_announce(app, data, &f, &a);
+            if(err) {
+                add_line(app, "ANN rejected: %s", err);
+            } else {
+                remember_nick(app, f.sender, &a);
+                add_line(app, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
+            }
         } else {
             add_line(app, "ANN bad tlv");
         }
         break;
     }
-    case BC_TYPE_MESSAGE:
-        if(f.flags & BC_FLAG_COMPRESSED) {
+    case BC_TYPE_MESSAGE: {
+        Nick* from = find_nick(app, f.sender);
+        if(!from || !bc_frame_verify(data, &f, from->key)) {
+            // iOS drops these; show them marked so spoofing stays visible while debugging
+            add_line(app, "~%s (unverified)", nick_of(app, f.sender));
+        } else if(f.flags & BC_FLAG_COMPRESSED) {
             add_line(app, "%s: (deflate %luB)", nick_of(app, f.sender), f.original_size);
         } else {
             add_line(
                 app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 30u), f.payload);
         }
         break;
+    }
     case BC_TYPE_FRAGMENT:
         if(f.payload_len >= 13) {
             const uint8_t* p = f.payload;
@@ -173,10 +204,11 @@ static void draw(Canvas* canvas, void* ctx) {
     snprintf(head, sizeof(head), "bitchat %s", st);
     canvas_draw_str(canvas, 0, 10, head);
     canvas_set_font(canvas, FontSecondary);
-    if(app->mtu) {
-        snprintf(head, sizeof(head), "mtu %u", app->mtu);
-        canvas_draw_str_aligned(canvas, 128, 0, AlignRight, AlignTop, head);
-    }
+    // own short id, and whether the utc offset is known yet (needed before sending anything)
+    snprintf(
+        head, sizeof(head), "%02x%02x %s", app->ident.peer_id[0], app->ident.peer_id[1],
+        app->clock.known ? "clk" : "clk?");
+    canvas_draw_str_aligned(canvas, 128, 0, AlignRight, AlignTop, head);
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     for(uint8_t i = 0; i < LINES; i++) {
         canvas_draw_str(canvas, 0, 21 + i * 10, app->lines[(app->line_next + i) % LINES]);
@@ -197,6 +229,13 @@ int32_t bitchat_main(void* p) {
 
     app->ble_item = malloc(sizeof(RxItem));
     app->storage = furi_record_open(RECORD_STORAGE);
+    furi_check(bc_identity_load(app->storage, &app->ident));
+    bc_clock_load(app->storage, &app->clock);
+    FURI_LOG_I(
+        TAG, "identity %02x%02x%02x%02x%02x%02x%02x%02x%s", app->ident.peer_id[0],
+        app->ident.peer_id[1], app->ident.peer_id[2], app->ident.peer_id[3], app->ident.peer_id[4],
+        app->ident.peer_id[5], app->ident.peer_id[6], app->ident.peer_id[7],
+        app->ident.created ? " (new)" : "");
 
     ViewPort* vp = view_port_alloc();
     view_port_draw_callback_set(vp, draw, app);
@@ -248,6 +287,7 @@ int32_t bitchat_main(void* p) {
     if(app->rx_dropped) FURI_LOG_W(TAG, "dropped %lu rx events", app->rx_dropped);
     free(item);
     free(app->ble_item);
+    memset(&app->ident, 0, sizeof(app->ident)); // secret keys
     furi_message_queue_free(input);
     furi_message_queue_free(app->rx);
     furi_mutex_free(app->mutex);

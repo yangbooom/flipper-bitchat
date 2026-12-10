@@ -42,6 +42,27 @@ def main():
                ", ".join(c_str(p) for p in fr["fragmentPayloadsHex"]))
     out.append("static const char* const vec_fragment_inner = %s;" % c_str(fr["innerFrameHex"]))
     out.append("")
+    inp = d["inputs"]
+    out.append("static const char* const vec_signing_seed = %s;" % c_str(inp["signingSeed"]))
+    out.append("static const char* const vec_signing_pub = %s;" % c_str(inp["signingPublicKey"]))
+    out.append("static const char* const vec_peer_pub = %s;" % c_str(d["peerID"]["publicKeyHex"]))
+    out.append("static const char* const vec_peer_id = %s;" % c_str(d["peerID"]["shortPeerID"]))
+    out.append("")
+
+    out.append("typedef struct { const char* name; const char* wire; const char* relayed; const char* preimage;"
+               " const char* signature; } VecSigned;")
+    out.append("static const VecSigned vec_signed[] = {")
+    for c in d["wirePayloadInterop"]["cases"]:
+        out.append("    {%s, %s, %s, %s, %s}," % (
+            c_str(c["name"]), c_str(c["wireFrameHex"]), c_str(c["relayedWireFrameHex"]),
+            c_str(c["signingPreimageHex"]), c_str(c["signatureHex"])))
+    out.append("};")
+    out.append("")
+
+    out.append("typedef struct { int in; int target; } VecBlock;")
+    out.append("static const VecBlock vec_signing_blocks[] = {%s};" % ", ".join(
+        "{%d, %d}" % (b["inputLength"], b["targetLength"]) for b in d["padding"]["signingBlockSizes"]))
+    out.append("")
     print("\n".join(out))
 
 

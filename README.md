@@ -11,7 +11,7 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 |---|---|
 | 1. Radar: find phones advertising the bitchat service | done |
 | 2. Peripheral: advertise + GATT server, receive and decode frames from the phone | done |
-| 3. Identity (X25519 + Ed25519 on SD) and UTC clock | |
+| 3. Identity (X25519 + Ed25519 on SD) and UTC clock | done |
 | 4. Announce: show up as a peer on the phone | |
 | 5. Send and receive public messages (fragments, inflate) | |
 | 6. Relay, private chats (Noise) | later |
@@ -26,6 +26,7 @@ Expects `../flipper-ble-scanner` next to this repo, already built (`./build.sh` 
 ./build.sh          # build app/bitchat.fap
 ./build.sh launch   # install to Apps > Bluetooth and start it
 cc -I app tools/adv_test.c -o /tmp/adv_test && /tmp/adv_test   # host check of the adv parser
+cc -I app -I tools app/proto.c app/lib/monocypher/*.c tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test   # wire format + crypto vs bitchat vectors
 ```
 
 Open bitchat on the iPhone and keep it in the foreground: in the background iOS moves service UUIDs

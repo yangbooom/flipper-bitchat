@@ -7,5 +7,7 @@ App(
     stack_size=4 * 1024,
     fap_category="Bluetooth",
     fap_version="0.1",
+    fap_libs=["mbedtls"],
+    sources=["*.c", "lib/monocypher/*.c"],
     fap_description="bitchat BLE mesh peer. Needs the patched Momentum firmware with the full BLE stack (see flipper-ble-scanner).",
 )

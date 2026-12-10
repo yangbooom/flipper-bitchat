@@ -1,5 +1,7 @@
 #include "proto.h"
+#include "lib/monocypher/monocypher-ed25519.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static uint32_t be(const uint8_t* p, size_t n) {
@@ -116,4 +118,44 @@ const char* bc_type_name(uint8_t type) {
     default:
         return "?";
     }
+}
+
+void bc_peer_id(const uint8_t noise_pub[BC_KEY_LEN], uint8_t out[BC_ID_LEN]) {
+    uint8_t h[32];
+    bc_sha256(noise_pub, BC_KEY_LEN, h);
+    memcpy(out, h, BC_ID_LEN);
+}
+
+// MessagePadding.signingBlockSize: the bucket is picked with +16, the pad is target - n
+static size_t signing_block_size(size_t n) {
+    static const size_t blocks[] = {256, 512, 1024, 2048};
+    for(size_t i = 0; i < 4; i++) {
+        if(n + 16 <= blocks[i]) return blocks[i];
+    }
+    return n;
+}
+
+size_t bc_signing_preimage(const uint8_t* unsigned_enc, size_t n, uint8_t* out, size_t cap) {
+    if(n < 12) return 0;
+    size_t target = signing_block_size(n);
+    size_t pad = target - n;
+    size_t total = (pad >= 1 && pad <= 255) ? target : n;
+    if(total > cap) return 0;
+    memcpy(out, unsigned_enc, n);
+    out[2] = 0; // ttl changes on relay
+    out[11] &= (uint8_t)~(BC_FLAG_SIGNATURE | BC_FLAG_RSR);
+    memset(&out[n], (uint8_t)pad, total - n);
+    return total;
+}
+
+bool bc_frame_verify(const uint8_t* raw, const BcFrame* f, const uint8_t key[BC_KEY_LEN]) {
+    if(!f->signature) return false;
+    size_t n = f->frame_len - BC_SIG_LEN;
+    size_t cap = signing_block_size(n);
+    uint8_t* pre = malloc(cap); // up to 2 KB: keep it off small stacks
+    if(!pre) return false;
+    size_t len = bc_signing_preimage(raw, n, pre, cap);
+    bool ok = len && crypto_ed25519_check(f->signature, key, pre, len) == 0;
+    free(pre);
+    return ok;
 }
