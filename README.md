@@ -12,7 +12,7 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 | 1. Radar: find phones advertising the bitchat service | done |
 | 2. Peripheral: advertise + GATT server, receive and decode frames from the phone | done |
 | 3. Identity (X25519 + Ed25519 on SD) and UTC clock | done |
-| 4. Announce: show up as a peer on the phone | |
+| 4. Announce: show up as a peer on the phone | done |
 | 5. Send and receive public messages (fragments, inflate) | |
 | 6. Relay, private chats (Noise) | later |
 
