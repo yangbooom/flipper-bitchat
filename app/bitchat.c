@@ -17,7 +17,7 @@
 
 #define TAG        "bitchat"
 #define RX_DEPTH   4
-#define ROWS       48 // history
+#define ROWS       80 // history: a 560-char message takes 27 rows
 #define ROW_LEN    22 // ponytail: fixed wrap at 21 chars of the secondary font, measure if it clips
 #define VISIBLE    4
 #define SEEN       32
@@ -91,7 +91,7 @@ static const char* const presets[] = {
 
 // the flipper fonts have no hangul or emoji: each non-ascii character shows as one '?'
 static void add_line(App* app, const char* fmt, ...) {
-    char text[320];
+    char text[600];
     va_list args;
     va_start(args, fmt);
     vsnprintf(text, sizeof(text), fmt, args);
@@ -275,7 +275,7 @@ static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
         e->type = f.type;
         app->seen_next = (app->seen_next + 1) % SEEN;
         bc_clock_learn(app->storage, &app->clock, f.timestamp);
-        add_line(app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 280u), f.payload);
+        add_line(app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 560u), f.payload);
         break;
     }
     case BC_TYPE_FRAGMENT:

@@ -122,6 +122,8 @@ ver typ ttl timestamp(ms)   flg len  senderID          "hello mesh"
 - iOS keeps an assembly for 30 s (`TC:188`).
 - For C: cap concurrent assemblies (for example 2-4), cap total size (for example 2 KB), and drop originalType values you do not handle (0x21, 0x22, 0x24, 0x11, ...) without buffering them.
 
+**Observed (2026-12-11, macOS bitchat -> Flipper, ATT MTU 414):** a 659-char message went out as 2 fragments with slices of 368 and 241 bytes (368 = 411 - 43, as above). Messages of 120 and 520 chars came compressed (flags 0x06) in one frame of 180 and 368 bytes.
+
 **Can the Flipper avoid sending fragments?** Yes. A minimal announce is about `156 + nick` bytes, and a message is `86 + text` bytes. As a peripheral you can also split one frame across several notifications (§8), so a fragment TX path is not needed.
 **Must it receive them?** **Yes.** iOS announces carry neighbors and capabilities and are about 170-280 bytes. Messages are fragmented whenever frame > `MTU-3` for any of iOS's links. With ATT MTU 185, a text over about 96 bytes is fragmented.
 
