@@ -103,7 +103,8 @@ static BleEventAckStatus bc_svc_event(void* event, void* context) {
 bool bc_profile_send(FuriHalBleProfileBase* profile, const uint8_t* frame, size_t len) {
     furi_check(profile && profile->config == bc_profile);
     BcProfile* p = (BcProfile*)profile;
-    size_t step = MIN((size_t)p->mtu - 3, (size_t)TX_CHUNK_MAX);
+    uint16_t mtu = MAX(p->mtu, 23); // the att minimum: a bogus smaller value must not stall the loop
+    size_t step = MIN((size_t)mtu - 3, (size_t)TX_CHUNK_MAX);
     for(size_t off = 0; off < len; off += step) {
         Chunk c = {.data = &frame[off], .len = MIN(step, len - off)};
         // returns true on failure; it already retries while the stack is out of buffers
