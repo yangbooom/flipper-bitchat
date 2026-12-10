@@ -159,3 +159,58 @@ bool bc_frame_verify(const uint8_t* raw, const BcFrame* f, const uint8_t key[BC_
     free(pre);
     return ok;
 }
+
+size_t bc_announce_build(
+    const char* nick,
+    size_t nick_len,
+    const uint8_t noise_pub[BC_KEY_LEN],
+    const uint8_t sign_pub[BC_KEY_LEN],
+    uint8_t* out) {
+    if(nick_len > 255) nick_len = 255;
+    uint8_t* p = out;
+    *p++ = 0x01;
+    *p++ = (uint8_t)nick_len;
+    memcpy(p, nick, nick_len);
+    p += nick_len;
+    *p++ = 0x02;
+    *p++ = BC_KEY_LEN;
+    memcpy(p, noise_pub, BC_KEY_LEN);
+    p += BC_KEY_LEN;
+    *p++ = 0x03;
+    *p++ = BC_KEY_LEN;
+    memcpy(p, sign_pub, BC_KEY_LEN);
+    p += BC_KEY_LEN;
+    return p - out;
+}
+
+size_t bc_frame_build(
+    uint8_t type,
+    uint64_t timestamp_ms,
+    const uint8_t sender[BC_ID_LEN],
+    const uint8_t* payload,
+    size_t payload_len,
+    const uint8_t sign_sk[64],
+    uint8_t* out,
+    size_t cap) {
+    size_t n = 14 + BC_ID_LEN + payload_len;
+    if(payload_len > 0xFFFF || n + BC_SIG_LEN > cap) return 0;
+    out[0] = 1;
+    out[1] = type;
+    out[2] = 7;
+    for(int i = 0; i < 8; i++) out[3 + i] = (uint8_t)(timestamp_ms >> (56 - 8 * i));
+    out[11] = 0; // flags: the preimage is the unsigned encoding
+    out[12] = (uint8_t)(payload_len >> 8);
+    out[13] = (uint8_t)payload_len;
+    memcpy(&out[14], sender, BC_ID_LEN);
+    memcpy(&out[14 + BC_ID_LEN], payload, payload_len);
+
+    size_t pcap = signing_block_size(n);
+    uint8_t* pre = malloc(pcap);
+    if(!pre) return 0;
+    size_t plen = bc_signing_preimage(out, n, pre, pcap);
+    if(plen) crypto_ed25519_sign(&out[n], sign_sk, pre, plen);
+    free(pre);
+    if(!plen) return 0;
+    out[11] = BC_FLAG_SIGNATURE;
+    return n + BC_SIG_LEN;
+}

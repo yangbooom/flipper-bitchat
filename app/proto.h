@@ -73,3 +73,25 @@ size_t bc_signing_preimage(const uint8_t* unsigned_enc, size_t n, uint8_t* out, 
 
 /** verifies a decoded frame's Ed25519 signature against key. raw: the bytes it was decoded from */
 bool bc_frame_verify(const uint8_t* raw, const BcFrame* f, const uint8_t key[BC_KEY_LEN]);
+
+// ---- tx (PROTOCOL.md 1, 4, 5) ----
+
+/** announce payload: TLV 01 nick, 02 noise key, 03 signing key. out needs 2 + nick_len + 68 */
+size_t bc_announce_build(
+    const char* nick,
+    size_t nick_len,
+    const uint8_t noise_pub[BC_KEY_LEN],
+    const uint8_t sign_pub[BC_KEY_LEN],
+    uint8_t* out);
+
+/** signed broadcast frame as iOS sends it: v1, ttl 7, no recipient, not compressed, not padded.
+ * sign_sk: monocypher ed25519 secret key (seed || public). returns its length, 0 if it does not fit */
+size_t bc_frame_build(
+    uint8_t type,
+    uint64_t timestamp_ms,
+    const uint8_t sender[BC_ID_LEN],
+    const uint8_t* payload,
+    size_t payload_len,
+    const uint8_t sign_sk[64],
+    uint8_t* out,
+    size_t cap);

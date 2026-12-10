@@ -182,12 +182,43 @@ static void captures(const char* path) {
     printf("captures: %zu announces, %zu messages from %zu peers verified\n", ann, msg, known);
 }
 
+// what the Flipper sends must decode, verify and match the vectors byte for byte (up to the signature)
+static void tx(void) {
+    uint8_t seed[32], sk[64], pub[32], noise[32], sender[8], payload[256], frame[BUF], want[BUF];
+    unhex(vec_signing_seed, seed);
+    crypto_ed25519_key_pair(sk, pub, seed);
+    unhex(vec_peer_pub, noise);
+    unhex("1122334455667788", sender);
+
+    const VecAnnounce* va = &vec_announces[0]; // minimal
+    size_t plen = bc_announce_build(va->nickname, strlen(va->nickname), noise, pub, payload);
+    assert(eq_hex(payload, plen, va->encoded));
+
+    const VecFrame* vf = &vec_frames[0]; // v1_public_message, unsigned in the vectors
+    size_t wlen = unhex(vf->unpadded, want);
+    size_t len = bc_frame_build(vf->type, vf->ts, sender, (const uint8_t*)"hello mesh", 10, sk, frame, sizeof(frame));
+    assert(len == wlen + BC_SIG_LEN);
+    assert(memcmp(frame, want, 11) == 0 && frame[11] == BC_FLAG_SIGNATURE);
+    assert(memcmp(&frame[12], &want[12], wlen - 12) == 0);
+    BcFrame f;
+    assert(bc_frame_decode(frame, len, &f) && f.ttl == 7 && f.signature);
+    assert(bc_frame_verify(frame, &f, pub));
+
+    len = bc_frame_build(BC_TYPE_ANNOUNCE, vf->ts, sender, payload, plen, sk, frame, sizeof(frame));
+    BcAnnounce a;
+    assert(bc_frame_decode(frame, len, &f) && bc_announce_parse(f.payload, f.payload_len, &a));
+    assert(bc_frame_verify(frame, &f, a.signing_key));
+    assert(bc_frame_build(BC_TYPE_MESSAGE, 0, sender, payload, plen, sk, frame, 100) == 0); // too small
+    puts("tx announce + message ok");
+}
+
 int main(int argc, char** argv) {
     frames();
     announces();
     fragments();
     keys();
     signing();
+    tx();
     if(argc > 1) captures(argv[1]);
     puts("proto_test ok");
     return 0;

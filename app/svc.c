@@ -15,10 +15,26 @@
 // ATTR_MODIFIED offset: bit 15 set while more chunks of the same write follow
 #define OFFSET_MORE 0x8000
 
+// a notify update is one aci_gatt_update_char_value: at most 249 bytes (ble_gatt_aci.h)
+#define TX_CHUNK_MAX 240
+
+typedef struct {
+    const uint8_t* data;
+    uint16_t len;
+} Chunk;
+
+// no context: the value's max length when the characteristic is added. a Chunk: the bytes to notify
+static bool bc_char_data(const void* context, const uint8_t** data, uint16_t* len) {
+    const Chunk* c = context;
+    if(data) *data = c ? c->data : NULL;
+    *len = c ? c->len : BC_RX_MAX;
+    return false; // nothing to free
+}
+
 static const BleGattCharacteristicParams bc_char = {
     .name = "bitchat",
-    .data_prop_type = FlipperGattCharacteristicDataFixed,
-    .data.fixed.length = BC_RX_MAX,
+    .data_prop_type = FlipperGattCharacteristicDataCallback,
+    .data.callback.fn = bc_char_data,
     .uuid.Char_UUID_128 = BC_CHAR_UUID,
     .uuid_type = UUID_TYPE_128,
     // iOS writes without response, checks for write, subscribes to notify (PROTOCOL.md 8)
@@ -37,6 +53,7 @@ typedef struct {
     BleGattCharacteristicInstance chr;
     uint8_t rx[BC_RX_MAX];
     size_t rx_len;
+    volatile uint16_t mtu;
 } BcProfile;
 
 static void emit(BcProfile* p, BcSvcEventType type, const uint8_t* data, size_t len) {
@@ -53,6 +70,7 @@ static BleEventAckStatus bc_svc_event(void* event, void* context) {
 
     if(ecode == ACI_ATT_EXCHANGE_MTU_RESP_VSEVT_CODE) {
         const aci_att_exchange_mtu_resp_event_rp0* mtu = (const void*)evt;
+        p->mtu = mtu->Server_RX_MTU;
         emit(p, BcSvcEventMtu, NULL, mtu->Server_RX_MTU);
         return BleEventNotAck; // observe only, gap may want it too
     }
@@ -82,10 +100,23 @@ static BleEventAckStatus bc_svc_event(void* event, void* context) {
     return BleEventAckFlowEnable;
 }
 
+bool bc_profile_send(FuriHalBleProfileBase* profile, const uint8_t* frame, size_t len) {
+    furi_check(profile && profile->config == bc_profile);
+    BcProfile* p = (BcProfile*)profile;
+    size_t step = MIN((size_t)p->mtu - 3, (size_t)TX_CHUNK_MAX);
+    for(size_t off = 0; off < len; off += step) {
+        Chunk c = {.data = &frame[off], .len = MIN(step, len - off)};
+        // returns true on failure; it already retries while the stack is out of buffers
+        if(ble_gatt_characteristic_update(p->svc_handle, &p->chr, &c)) return false;
+    }
+    return true;
+}
+
 static FuriHalBleProfileBase* bc_profile_start(FuriHalBleProfileParams params) {
     BcProfile* p = malloc(sizeof(BcProfile));
     p->base.config = bc_profile;
     p->params = *(BcProfileParams*)params;
+    p->mtu = 23; // until the phone exchanges a bigger one
     p->handler = ble_event_dispatcher_register_svc_handler(bc_svc_event, p);
 
     Service_UUID_t uuid;

@@ -21,3 +21,7 @@ typedef struct {
 } BcProfileParams;
 
 extern const FuriHalBleProfileTemplate* const bc_profile;
+
+/** notifies one frame to the subscribed phone, split into back-to-back notifications of at most
+ * MTU - 3 bytes: iOS reassembles them from the header length (PROTOCOL.md 8). call it from one thread */
+bool bc_profile_send(FuriHalBleProfileBase* profile, const uint8_t* frame, size_t len);

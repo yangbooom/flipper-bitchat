@@ -4,7 +4,7 @@ App(
     apptype=FlipperAppType.EXTERNAL,
     entry_point="bitchat_main",
     requires=["gui", "storage", "bt"],
-    stack_size=4 * 1024,
+    stack_size=6 * 1024,
     fap_category="Bluetooth",
     fap_version="0.1",
     fap_libs=["mbedtls"],

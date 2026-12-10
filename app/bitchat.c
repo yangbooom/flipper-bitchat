@@ -6,6 +6,7 @@
 #include <bt/bt_service/bt.h>
 #include <furi_hal_bt.h>
 #include <furi_hal_rtc.h>
+#include <furi_hal_version.h>
 #include <storage/storage.h>
 #include <string.h>
 
@@ -46,6 +47,9 @@ typedef struct {
     Storage* storage;
     BcIdentity ident;
     BcClock clock;
+    FuriHalBleProfileBase* profile;
+    uint32_t next_announce; // tick
+    uint8_t tx[256];
     // filled on the ble event thread (its stack is 1280 B, too small for an RxItem); the queue copies it
     RxItem* ble_item;
 } App;
@@ -145,6 +149,23 @@ static void log_frame(App* app, const uint8_t* data, size_t len) {
     }
     storage_file_close(log);
     storage_file_free(log);
+}
+
+// PROTOCOL.md 1: v1, ttl 7 (a direct announce for iOS), signed, TLVs 1-3 only
+static void send_announce(App* app) {
+    const char* nick = furi_hal_version_get_name_ptr();
+    if(!nick) nick = "flipper";
+    uint8_t payload[2 + 16 + 2 * (2 + BC_KEY_LEN)];
+    size_t plen = bc_announce_build(
+        nick, MIN(strlen(nick), 16u), app->ident.noise_pk, app->ident.sign_pk, payload);
+    size_t len = bc_frame_build(
+        BC_TYPE_ANNOUNCE, bc_clock_now_ms(&app->clock), app->ident.peer_id, payload, plen,
+        app->ident.sign_sk, app->tx, sizeof(app->tx));
+    if(!len || !bc_profile_send(app->profile, app->tx, len)) {
+        add_line(app, "announce send failed");
+        return;
+    }
+    FURI_LOG_I(TAG, "announced as %s (%u B, mtu %u)", nick, (unsigned)len, app->mtu);
 }
 
 static void handle_frame(App* app, const uint8_t* data, size_t len) {
@@ -268,12 +289,21 @@ int32_t bitchat_main(void* p) {
 
     RxItem* item = malloc(sizeof(RxItem));
     InputEvent ev;
+    app->profile = profile;
     for(bool run = true; run;) {
+        // after the phone's own (verified) announce taught us the clock, or right away if it is
+        // known from an earlier run; every 10 s after that, iOS forgets a peer 60 s after lastSeen
+        if(app->subscribed && app->clock.known &&
+           (int32_t)(furi_get_tick() - app->next_announce) >= 0) {
+            send_announce(app);
+            app->next_announce = furi_get_tick() + furi_ms_to_ticks(10000);
+        }
         if(furi_message_queue_get(app->rx, item, 100) == FuriStatusOk) {
             if(item->type == BcSvcEventFrame) {
                 handle_frame(app, item->data, item->len);
             } else if(item->type == BcSvcEventSubscribed) {
                 app->subscribed = item->len;
+                app->next_announce = furi_get_tick(); // announce as soon as the clock allows
                 add_line(app, item->len ? "phone subscribed" : "phone unsubscribed");
             } else if(item->type == BcSvcEventMtu) {
                 app->mtu = item->len;
