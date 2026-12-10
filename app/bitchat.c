@@ -1,8 +1,11 @@
 // bitchat peripheral: the phone connects, both sides announce, public messages go both ways.
 // every received frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging.
-// keys: up/down scroll, left/right pick a message, ok sends it, back quits
+// keys: up/down scroll, left/right pick a preset, ok opens the keyboard with it (send as is or
+// type over it), back quits
 #include <furi.h>
 #include <gui/gui.h>
+#include <gui/view_dispatcher.h>
+#include <gui/modules/text_input.h>
 #include <input/input.h>
 #include <bt/bt_service/bt.h>
 #include <furi_hal_bt.h>
@@ -21,6 +24,14 @@
 #define ROW_LEN    22 // ponytail: fixed wrap at 21 chars of the secondary font, measure if it clips
 #define VISIBLE    4
 #define SEEN       32
+#define DRAFT_LEN  128
+#define SENT_KEEP  4
+// iOS hides public messages over its spam limits (SpamFilterConfig.swift, TransportConfig.swift):
+// a burst of 5-6 per sender then one per 10 s, and a text of 10+ chars only twice per 10 minutes
+#define BURST      5
+#define REFILL_MS  10000
+#define REPEAT_MS  (10 * 60 * 1000)
+enum { ViewChat, ViewKeyboard };
 #define NICKS      16
 #define LOG_PATH   APP_DATA_PATH("rx.log")
 #define KEYS_PATH  APP_DATA_PATH(".bt.keys")
@@ -57,6 +68,17 @@ typedef struct {
     Seen seen[SEEN]; // verified messages, iOS relays copies (PROTOCOL.md 9)
     uint8_t seen_next;
     BcAssembly assembly;
+    ViewDispatcher* vd;
+    View* chat;
+    TextInput* keyboard;
+    char draft[DRAFT_LEN];
+    RxItem* item;
+    uint32_t tokens_ms; // send budget, in ms of refill: BURST * REFILL_MS when full
+    uint32_t tokens_at; // tick of the last refill
+    struct {
+        uint32_t hash, tick;
+    } sent[SENT_KEEP];
+    uint8_t sent_next;
     uint8_t plain[BC_ASM_MAX]; // inflated payload
     Nick nicks[NICKS];
     Storage* storage;
@@ -296,10 +318,50 @@ static void handle_frame(App* app, const uint8_t* data, size_t len) {
     dispatch(app, data, &f);
 }
 
+static uint32_t ticks_ms(uint32_t ticks) {
+    return (uint32_t)((uint64_t)ticks * 1000 / furi_kernel_get_tick_frequency());
+}
+
+static uint32_t text_hash(const char* t) {
+    uint32_t h = 2166136261u;
+    while(*t) h = (h ^ (uint8_t)*t++) * 16777619u;
+    return h;
+}
+
+// why the phone would hide this message now, or NULL. ponytail: exact repeats only, iOS also
+// hides near copies (80% similar)
+static const char* spam_limit(App* app, const char* text, char* why, size_t len) {
+    uint32_t now = furi_get_tick();
+    uint32_t full = BURST * REFILL_MS;
+    app->tokens_ms = MIN(full, app->tokens_ms + ticks_ms(now - app->tokens_at));
+    app->tokens_at = now;
+    if(app->tokens_ms < REFILL_MS) {
+        snprintf(why, len, "slow down: wait %lus", (REFILL_MS - app->tokens_ms + 999) / 1000);
+        return why;
+    }
+    if(strlen(text) >= 10) {
+        uint32_t h = text_hash(text);
+        int copies = 0;
+        for(int i = 0; i < SENT_KEEP; i++) {
+            if(app->sent[i].hash == h && ticks_ms(now - app->sent[i].tick) < REPEAT_MS) {
+                copies++;
+            }
+        }
+        if(copies >= 2) return "repeat: phones hide it";
+    }
+    return NULL;
+}
+
 // PROTOCOL.md 4: raw utf-8, v1, ttl 7, signed, broadcast
 static void send_message(App* app, const char* text) {
     if(!app->subscribed || !app->clock.known) {
         add_line(app, "not linked to a phone yet");
+        return;
+    }
+    char why[32];
+    const char* limit = spam_limit(app, text, why, sizeof(why));
+    if(limit) {
+        add_line(app, "%s", limit);
         return;
     }
     // a strictly increasing timestamp: iOS drops a resend with the same sender, time and type
@@ -313,11 +375,15 @@ static void send_message(App* app, const char* text) {
         add_line(app, "send failed");
         return;
     }
+    app->tokens_ms -= REFILL_MS;
+    app->sent[app->sent_next].hash = text_hash(text);
+    app->sent[app->sent_next].tick = furi_get_tick();
+    app->sent_next = (app->sent_next + 1) % SENT_KEEP;
     add_line(app, "me: %s", text);
 }
 
-static void draw(Canvas* canvas, void* ctx) {
-    App* app = ctx;
+static void draw(Canvas* canvas, void* model) {
+    App* app = *(App**)model;
     canvas_clear(canvas);
     canvas_set_font(canvas, FontPrimary);
     const char* st = app->bt_status == BtStatusConnected   ? (app->subscribed ? "linked" : "conn") :
@@ -348,8 +414,79 @@ static void draw(Canvas* canvas, void* ctx) {
     canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignBottom, head);
 }
 
-static void on_input(InputEvent* event, void* ctx) {
-    furi_message_queue_put(ctx, event, FuriWaitForever);
+static void redraw(App* app) {
+    view_get_model(app->chat);
+    view_commit_model(app->chat, true);
+}
+
+// the keyboard has no space key ('_' long-pressed gives one): in chat '_' is a space
+static void on_typed(void* ctx) {
+    App* app = ctx;
+    for(char* c = app->draft; *c; c++) {
+        if(*c == '_') *c = ' ';
+    }
+    char* t = app->draft;
+    while(*t == ' ') t++;
+    if(*t) send_message(app, t);
+    view_dispatcher_switch_to_view(app->vd, ViewChat);
+}
+
+static bool on_chat_input(InputEvent* ev, void* ctx) {
+    App* app = ctx;
+    if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return false;
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    if(ev->key == InputKeyUp && app->scroll + VISIBLE < app->row_count) app->scroll++;
+    if(ev->key == InputKeyDown && app->scroll) app->scroll--;
+    furi_mutex_release(app->mutex);
+    if(ev->key == InputKeyLeft) app->preset = (app->preset + PRESETS - 1) % PRESETS;
+    if(ev->key == InputKeyRight) app->preset = (app->preset + 1) % PRESETS;
+    if(ev->type == InputTypeShort && ev->key == InputKeyOk) {
+        // the preset as default text: ok on "save" sends it, the first key typed replaces it
+        strlcpy(app->draft, presets[app->preset], sizeof(app->draft));
+        text_input_reset(app->keyboard);
+        text_input_set_header_text(app->keyboard, "message (_ = space)");
+        text_input_set_result_callback(
+            app->keyboard, on_typed, app, app->draft, sizeof(app->draft), true);
+        view_dispatcher_switch_to_view(app->vd, ViewKeyboard);
+    }
+    if(ev->key == InputKeyBack) return false; // leaves through the navigation callback
+    redraw(app);
+    return true;
+}
+
+static uint32_t back_to_chat(void* ctx) {
+    UNUSED(ctx);
+    return ViewChat;
+}
+
+static bool on_navigation(void* ctx) {
+    UNUSED(ctx);
+    return false; // back on the chat view quits
+}
+
+// every 50 ms on the gui thread: frames from the ble thread, periodic announces, redraw
+static void on_tick(void* ctx) {
+    App* app = ctx;
+    // after the phone's own (verified) announce taught us the clock, or right away if it is
+    // known from an earlier run; every 10 s after that, iOS forgets a peer 60 s after lastSeen
+    if(app->subscribed && app->clock.known &&
+       (int32_t)(furi_get_tick() - app->next_announce) >= 0) {
+        send_announce(app);
+        app->next_announce = furi_get_tick() + furi_ms_to_ticks(10000);
+    }
+    RxItem* item = app->item;
+    while(furi_message_queue_get(app->rx, item, 0) == FuriStatusOk) {
+        if(item->type == BcSvcEventFrame) {
+            handle_frame(app, item->data, item->len);
+        } else if(item->type == BcSvcEventSubscribed) {
+            app->subscribed = item->len;
+            app->next_announce = furi_get_tick(); // announce as soon as the clock allows
+            add_line(app, item->len ? "phone subscribed" : "phone unsubscribed");
+        } else if(item->type == BcSvcEventMtu) {
+            app->mtu = item->len;
+        }
+    }
+    redraw(app);
 }
 
 int32_t bitchat_main(void* p) {
@@ -357,7 +494,9 @@ int32_t bitchat_main(void* p) {
     App* app = malloc(sizeof(App)); // zeroed by furi malloc
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     app->rx = furi_message_queue_alloc(RX_DEPTH, sizeof(RxItem));
-    FuriMessageQueue* input = furi_message_queue_alloc(8, sizeof(InputEvent));
+    app->item = malloc(sizeof(RxItem));
+    app->tokens_ms = BURST * REFILL_MS;
+    app->tokens_at = furi_get_tick();
 
     app->ble_item = malloc(sizeof(RxItem));
     app->storage = furi_record_open(RECORD_STORAGE);
@@ -369,58 +508,37 @@ int32_t bitchat_main(void* p) {
         app->ident.peer_id[5], app->ident.peer_id[6], app->ident.peer_id[7],
         app->ident.created ? " (new)" : "");
 
-    ViewPort* vp = view_port_alloc();
-    view_port_draw_callback_set(vp, draw, app);
-    view_port_input_callback_set(vp, on_input, input);
+    app->vd = view_dispatcher_alloc();
+    view_dispatcher_set_event_callback_context(app->vd, app);
+    view_dispatcher_set_navigation_event_callback(app->vd, on_navigation);
+    view_dispatcher_set_tick_event_callback(app->vd, on_tick, furi_ms_to_ticks(50));
+    app->chat = view_alloc();
+    view_set_context(app->chat, app);
+    view_allocate_model(app->chat, ViewModelTypeLockFree, sizeof(App*));
+    *(App**)view_get_model(app->chat) = app;
+    view_commit_model(app->chat, false);
+    view_set_draw_callback(app->chat, draw);
+    view_set_input_callback(app->chat, on_chat_input);
+    view_dispatcher_add_view(app->vd, ViewChat, app->chat);
+    app->keyboard = text_input_alloc();
+    view_set_previous_callback(text_input_get_view(app->keyboard), back_to_chat);
+    view_dispatcher_add_view(app->vd, ViewKeyboard, text_input_get_view(app->keyboard));
     Gui* gui = furi_record_open(RECORD_GUI);
-    gui_add_view_port(gui, vp, GuiLayerFullscreen);
+    view_dispatcher_attach_to_gui(app->vd, gui, ViewDispatcherTypeFullscreen);
+    view_dispatcher_switch_to_view(app->vd, ViewChat);
 
     Bt* bt = furi_record_open(RECORD_BT);
     bt_disconnect(bt);
     furi_delay_ms(200); // let core2 flush its nvm, as the hid app does
     bt_keys_storage_set_storage_path(bt, KEYS_PATH);
     BcProfileParams params = {.callback = on_svc, .context = app};
-    FuriHalBleProfileBase* profile = bt_profile_start(bt, bc_profile, &params);
-    furi_check(profile);
+    app->profile = bt_profile_start(bt, bc_profile, &params);
+    furi_check(app->profile);
     furi_hal_bt_start_advertising();
     bt_set_status_changed_callback(bt, on_bt_status, app);
     add_line(app, "waiting for phone");
 
-    RxItem* item = malloc(sizeof(RxItem));
-    InputEvent ev;
-    app->profile = profile;
-    for(bool run = true; run;) {
-        // after the phone's own (verified) announce taught us the clock, or right away if it is
-        // known from an earlier run; every 10 s after that, iOS forgets a peer 60 s after lastSeen
-        if(app->subscribed && app->clock.known &&
-           (int32_t)(furi_get_tick() - app->next_announce) >= 0) {
-            send_announce(app);
-            app->next_announce = furi_get_tick() + furi_ms_to_ticks(10000);
-        }
-        if(furi_message_queue_get(app->rx, item, 100) == FuriStatusOk) {
-            if(item->type == BcSvcEventFrame) {
-                handle_frame(app, item->data, item->len);
-            } else if(item->type == BcSvcEventSubscribed) {
-                app->subscribed = item->len;
-                app->next_announce = furi_get_tick(); // announce as soon as the clock allows
-                add_line(app, item->len ? "phone subscribed" : "phone unsubscribed");
-            } else if(item->type == BcSvcEventMtu) {
-                app->mtu = item->len;
-            }
-        }
-        while(furi_message_queue_get(input, &ev, 0) == FuriStatusOk) {
-            if(ev.type != InputTypeShort && ev.type != InputTypeRepeat) continue;
-            furi_mutex_acquire(app->mutex, FuriWaitForever);
-            if(ev.key == InputKeyUp && app->scroll + VISIBLE < app->row_count) app->scroll++;
-            if(ev.key == InputKeyDown && app->scroll) app->scroll--;
-            furi_mutex_release(app->mutex);
-            if(ev.key == InputKeyLeft) app->preset = (app->preset + PRESETS - 1) % PRESETS;
-            if(ev.key == InputKeyRight) app->preset = (app->preset + 1) % PRESETS;
-            if(ev.type == InputTypeShort && ev.key == InputKeyOk) send_message(app, presets[app->preset]);
-            if(ev.type == InputTypeShort && ev.key == InputKeyBack) run = false;
-        }
-        view_port_update(vp);
-    }
+    view_dispatcher_run(app->vd);
 
     bt_set_status_changed_callback(bt, NULL, NULL);
     bt_disconnect(bt);
@@ -429,15 +547,17 @@ int32_t bitchat_main(void* p) {
     furi_check(bt_profile_restore_default(bt));
     furi_record_close(RECORD_BT);
 
-    gui_remove_view_port(gui, vp);
+    view_dispatcher_remove_view(app->vd, ViewChat);
+    view_dispatcher_remove_view(app->vd, ViewKeyboard);
+    view_dispatcher_free(app->vd);
+    view_free(app->chat);
+    text_input_free(app->keyboard);
     furi_record_close(RECORD_GUI);
-    view_port_free(vp);
     furi_record_close(RECORD_STORAGE);
     if(app->rx_dropped) FURI_LOG_W(TAG, "dropped %lu rx events", app->rx_dropped);
-    free(item);
+    free(app->item);
     free(app->ble_item);
     memset(&app->ident, 0, sizeof(app->ident)); // secret keys
-    furi_message_queue_free(input);
     furi_message_queue_free(app->rx);
     furi_mutex_free(app->mutex);
     free(app);
