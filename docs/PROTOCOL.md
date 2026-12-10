@@ -1,4 +1,4 @@
-# bitchat BLE interop spec for Flipper Zero (public chat only)
+# bitchat BLE interop spec for Flipper Zero (public chat + private DMs)
 
 Source of truth: bitchat iOS v2.2.1 checkout (`../bitchat`). All citations are
 `file:line` in that tree. Abbreviations: `BP` = `localPackages/BitFoundation/Sources/BitFoundation/`,
@@ -193,7 +193,208 @@ Common `inputs`: noisePublicKey `a0..bf`, senderID `1122334455667788`, signingSe
 
 The repo tests check signatures with `isValidSignature` (`localPackages/BitFoundation/Tests/BitFoundationTests/WireFormatVectorTests.swift:240`), not by byte equality. **Confirmed NOT byte-exact** (teammate's Rust bitchat-core, ed25519-dalek): the vector signatures are randomized (CryptoKit `Curve25519.Signing` is non-deterministic), so deterministic RFC 8032 signing from seed `42..` does not reproduce `signatureHex`, even though the preimage is byte-identical and the vector signature verifies. The seed itself is a standard RFC 8032 seed: it derives `signingPublicKey` `2152f8d1...db12`, which is the check that your Ed25519 is the SHA-512 variant. Preimage reconstruction from both `wireFrameHex` and `relayedWireFrameHex` (TTL 4/5/6, RSR set) gives `signingPreimageHex` byte-exact, compressed cases included. In C: never compare signature bytes; assert `verify(sigHex, preimageHex, pub)`, preimage reconstruction, and sign-then-verify.
 
-## 12. Minimal implementation checklist (build order)
+## 12. Private chat (Noise)
+
+Scope: 1:1 text DMs over BLE between iOS and the Flipper. No relay, Nostr, files, groups or courier. Noise files are in `bitchat/Noise/`. `NSM` = `NoiseSessionManager.swift`, `NES` = `bitchat/Services/NoiseEncryptionService.swift`, `NPH` = `BLE/BLENoisePacketHandler.swift`.
+
+### 12.1 Handshake protocol
+
+| Item | Value | Source |
+|---|---|---|
+| Protocol name | `Noise_XX_25519_ChaChaPoly_SHA256` (exactly 32 bytes, so `h = name`, no hash) | `NoiseProtocol.swift:115-124, 406-417` |
+| Pattern | XX: `-> e` / `<- e, ee, s, es` / `-> s, se`. Every DM session is XX. IK/NK/X are used elsewhere (courier, prekeys), not for DMs | `NoiseProtocol.swift:800-807`, `NoiseSession.swift:79-85, 109-115` |
+| Prologue | **Empty.** `MixHash("")` is still applied (standard Noise) | `NoiseSession.swift:79-85` (no prologue passed), `NoiseProtocol.swift:579, 606-608` |
+| Handshake payloads | **Empty in all three messages.** No identity data, no signature | `NoiseSession.swift:94, 134` (`writeMessage()` with the default `Data()`, `NoiseProtocol.swift:623`) |
+| Message sizes | msg1 = 32 (e). msg2 = 96 (e 32, enc s 48, enc empty payload 16). msg3 = 64 (enc s 48, enc empty payload 16) | `NoiseProtocol.swift:631-660` |
+| Handshake AEAD nonce | Standard Noise implicit counter, no wire prefix | `NoiseProtocol.swift:476` (`split` only turns the prefix on for transport), `:304-333` |
+| HKDF | Standard Noise HKDF on HMAC-SHA256 | `NoiseProtocol.swift:419-444, 521-541` |
+| Max handshake message | 2048 B, else dropped | `NoiseSecurityConstants.swift:35`, `NES:652-655` |
+
+**Static key = TLV 0x02 key = peer ID.** When a handshake completes, iOS requires `SHA-256(remote static)[0..8] == senderID` of the handshake packets. Otherwise it fails with `peerIdentityMismatch` and drops the session (`NSM:744-748, 1189-1201`, `NPH:147-158`). Use the same X25519 static key that you announce in TLV 0x02 (§1, §2). The final handshake hash is not used for channel binding (`NoiseSession.swift:148`).
+
+**Key checks on the remote e and s:** a 32-byte length, not all-zero, not in a 15-entry RFC 7748 low-order list (`NoiseProtocol.swift:872-944`). Optional on the Flipper, but cheap.
+
+### 12.2 Who initiates, timeouts, failure
+
+**iOS starts XX (sends msg1) when:**
+- The user opens a DM with a peer that is connected or reachable and has no session (`bitchat/ViewModels/ChatPeerIdentityCoordinator.swift:397-408` → `BLE/BLEService+TransportConformance.swift:623-628`).
+- iOS sends a DM, delivery ack or read receipt and no session is established. The DM is queued until the handshake is done (`BLEService+LinkEventsAndReception.swift:526-560`, `BLEService+NoiseSession.swift:529-543`).
+- A verified direct announce arrives with `prekeys` or `privateMedia` caps, or iOS holds **any** courier mail and you have no session (`BLEService+AnnounceAndRebind.swift:32-47, 57-86`). So iOS can start a handshake without any user action.
+- iOS gets a `noiseEncrypted` from you while it has no session (`NPH:261-280`), or a decrypt fails with a lifecycle error (`NPH:315-319`).
+- Rekey or link revalidation: iOS checks every 60 s. It rekeys after more than 24 h idle or a session age of more than 21.6 h. It revalidates a cached session on a new direct link (`NES:124, 869-907`, `NoiseSession.swift:215-237`, `BLEService+NoiseSession.swift:45-70`). Both cases send a **fresh msg1 to an existing peer**.
+
+**The responder (Flipper) must:** accept a 32-byte msg1 from any sender at any time, including while it already has an established session with that sender. Reply with msg2. On a valid msg3, replace the old session (if any) with the new one. iOS treats `len == 32` (or no existing session) as a fresh initiation (`NSM:580-583`, `NoiseSecurityConstants.swift:37-38`).
+
+**Timeouts and retries (iOS side):**
+- Initiator waits 10 s for msg2. On timeout it drops the attempt, then makes **one** recovery retry if the peer is still reachable. After that it waits for the next trigger (`NoiseSecurityConstants.swift:40-41`, `NSM:880-921, 248-336`, `BLEService+LinkEventsAndReception.swift:563-587` `retryOnTimeout: true`).
+- Responder waits 20 s for msg3 (`NoiseSecurityConstants.swift:43-45`, `NSM:924-1007`).
+- Rate limit: 10 handshake messages per peer per minute (initiations and received messages both count), and 30 globally. Excess handshake messages are rejected (`NoiseSecurityConstants.swift:70-78`, `NES:566-571, 646-664`). So a full XX costs iOS 2 of the 10 slots. Do not spam msg1.
+- A msg1 that fails, or a responder that times out after iOS replaced an established session, restores the old session. Further unauthenticated msg1s are then ignored for 60 s while that session is established (`NSM:586-596, 801-811`, `NoiseSecurityConstants.swift:59-62`).
+
+**Handshake failure:** iOS drops the session. Unless the manager owns the retry or the failure is an identity mismatch, iOS starts its own new handshake if no session is left (`NPH:139-169`).
+
+**Tie-break when both sides send msg1:** each side compares the 16-char lowercase hex peer IDs. Because the IDs are fixed-length lowercase hex, this is `memcmp` of the 8 raw bytes (`BP/PeerID.swift:186-189, 355-358`). **The lower ID keeps the initiator role and ignores the other msg1. The higher ID drops its own attempt and responds** (`NSM:630-651`). The Flipper must apply the same rule.
+
+**Minimal Flipper policy:** act as responder always. Initiate only when you have a DM to send and no session. On an incoming `noiseEncrypted` you cannot decrypt, either initiate (iOS accepts a fresh msg1 even while established) or ignore it and wait for the iOS retry.
+
+### 12.3 Packet framing (types 0x10 and 0x11)
+
+| Field | noiseHandshake 0x10 | noiseEncrypted 0x11 | Source |
+|---|---|---|---|
+| version | 1 | 1 (2 only for private files or a source route) | `BLEService+LinkEventsAndReception.swift:589-600`, `BLEService+NoiseSession.swift:599-608` |
+| TTL | 7 | 7 | same, `TC:8` |
+| senderID | own peer ID | own peer ID | same |
+| recipient (flag 0x01) | **required** = the other peer's ID | **required** = the other peer's ID | same |
+| signature (flag 0x02) | **none** | **none** | `signature: nil` in both. The comment at `BLEService+LinkEventsAndReception.swift:247-250` |
+| payload | the raw Noise handshake message | `nonce32_BE ‖ ciphertext ‖ tag16` (§12.4) | `NPH:113-127`, `NoiseProtocol.swift:273-281` |
+| timestamp | ms now. The ±120 s gate (§9) applies | same | `BLEIngressLinkRegistry.swift:278-303` |
+| wire padding (iOS TX) | PKCS#7 to 256/512/... | same | `BLEOutboundPacketPolicy.swift:14-16` |
+| compression | Not in practice: msg sizes < 100 B, and ciphertext fails the compressibility probe (§7). **UNCONFIRMED** for every case. Keep the 0x04 RX path | `BP/CompressionUtil.swift:54, 114-134` |
+
+RX rules on iOS:
+- 0x10 is handled only if `recipientID == iOS ID` (`NPH:110`).
+- 0x11 is dropped if there is no recipient or the recipient is another ID (`NPH:203-211`).
+- No signature check and no "known peer" check apply to either type. Authentication is the Noise static-key check in §12.1.
+- The Noise peer is `packet.senderID` (`BLEService+LinkEventsAndReception.swift:986-991, 1061-1065`, `BLE/BLEReceivePipeline.swift:18`).
+
+**Flipper TX:** no padding needed. iOS decodes an exact-length frame first (§5). Use v1 and flags `0x01`.
+
+**Flipper RX:**
+- iOS frames arrive padded, so a handshake frame from iOS is 256 B. A DM frame is 256 B up to about 165 B of text with a UUID message ID, and 512 B above that.
+- **512-byte frames exceed ATT MTU 414 (and 256-byte frames exceed MTU 185), so iOS fragments them.** Fragment reassembly (§6) must accept `originalType` 0x10 and 0x11. This replaces the "drop 0x11" advice in §6 once DMs are enabled.
+- The fragments of a directed packet carry the recipient (§6).
+
+### 12.4 Transport encryption
+
+| Item | Value | Source |
+|---|---|---|
+| Split | standard `HKDF(ck, "")` → (k1, k2). **Initiator sends with k1, responder sends with k2** | `NoiseProtocol.swift:476-494, 759-762` |
+| AEAD | ChaCha20-Poly1305, **IETF / RFC 8439**, 96-bit nonce | CryptoKit `ChaChaPoly`, `NoiseProtocol.swift:243-252, 269` |
+| AEAD nonce (12 B) | `00 00 00 00 ‖ LE64(n)` (standard Noise) | `NoiseProtocol.swift:241-252` |
+| Wire payload | `BE32(n) ‖ ciphertext ‖ tag(16)`. Overhead 20 B | `NoiseProtocol.swift:273-281`, `NoiseSecurityConstants.swift:16-18` |
+| Counter | Per direction, starts at 0 after split, +1 per message. The sender refuses `n > 2^32-2` | `NoiseProtocol.swift:162-165, 262-271` |
+| Receiver nonce | Taken from the 4-byte prefix, **not** from a local counter. Sliding replay window of 1024. Duplicates and too-old nonces are rejected (dropped without killing the session). Out-of-order delivery is accepted | `NoiseProtocol.swift:173-239, 304-316`, `NPH:305-313` |
+| Associated data | **empty** | `NoiseSession.swift:183, 209` (default `Data()`) |
+| Size limits | plaintext <= 65535. ciphertext <= 65555 | `NoiseSecurityConstants.swift:14, 94-97` |
+| Message rate | 100/s per peer, 500/s global. Excess messages are dropped | `NoiseSecurityConstants.swift:72-78`, `NES:692, 774` |
+| Session lifetime | 24 h hard (encrypt and decrypt throw). iOS rekeys earlier with a new XX (§12.2). There is no in-band Noise `REKEY` | `NoiseSecurityConstants.swift:64-68`, `NoiseSession.swift:160-168, 190-195` |
+
+Handshake messages use the standard implicit nonce. **Only** transport messages carry the 4-byte prefix (`NoiseSession.swift:148` `useExtractedNonce: true`).
+
+**Monocypher note:** use `crypto_x25519` for DH. For the AEAD use `crypto_aead_init_ietf` (the RFC 8439 variant). **Do not** use `crypto_aead_lock`, which is XChaCha20. `crypto_aead_write`/`read` re-key the context after each call, so init a fresh context for each message. Check against `NoiseTestVectors.json` (§12.7). HMAC-SHA256 and SHA-256: use mbedtls.
+
+### 12.5 Plaintext inside 0x11
+
+`plaintext = type(1) ‖ body` (`BLENoisePayloadFactory.swift:30-35`, dispatch at `NPH:219-248`).
+
+| Type | Name | Body | Flipper |
+|---|---|---|---|
+| 0x01 | privateMessage | TLV, see below | **TX + RX** |
+| 0x02 | readReceipt | UTF-8 message ID of the message that was read, no TLV (`BLENoisePayloadFactory.swift:12-14`) | RX: optional. TX: optional |
+| 0x03 | delivered | UTF-8 message ID, no TLV (`BLENoisePayloadFactory.swift:16-18`) | **TX recommended**, RX optional |
+| 0x21 | authenticatedPeerState | `01 ‖ TLV(01 caps LE) ‖ TLV(02 ed25519 pub)` (`Packets.swift:140-215`) | Ignore. iOS sends it right after every handshake and re-probes (`BLEService+NoiseSession.swift:263-283, 349-370`). Sending it is not required for text |
+| 0x22, 0x10-0x12, 0x06-0x08, 0x20, 0x23-0x25 | Nostr route, verify, vouch, groups, voice, file, UWB, Wi-Fi | — | Ignore silently |
+
+All values: `BitchatProtocol.swift:74-108`. 0x09 is a legacy alias of 0x20 (`:113-117`). iOS ignores unknown type bytes (`NPH:225-228`).
+
+**privateMessage body** (`Packets.swift:218-340`):
+```
+00 <len u8> <messageID UTF-8>      // tag 0x00
+01 <len u8> <content UTF-8>        // tag 0x01, content <= 255 bytes
+```
+- Tag order on encode is ID first, then content. The decoder accepts any order. Both tags are required. A duplicate tag, an unknown tag or invalid UTF-8 rejects the whole message (`Packets.swift:292-338`). Tag 0x02 (u16 length, extended content) is decoded but used only for Nostr media; BLE DMs never carry it (`Packets.swift:218-262`, `BLEService+LinkEventsAndReception.swift:520-524`).
+- iOS uses `UUID().uuidString` (36 chars, uppercase) as the ID (`bitchat/ViewModels/ChatPrivateConversationCoordinator.swift:215`, `BLE/BLEService+MessagingAPI.swift:734`). Any UTF-8 string of 1-255 bytes is decoded. **Use a fresh unique ID per message.** iOS drops a DM whose ID it has already seen in that chat (`ChatPrivateConversationCoordinator.swift:1013`).
+- Content longer than 255 UTF-8 bytes is refused by iOS on send (`BLEService+LinkEventsAndReception.swift:520-524`). Keep Flipper TX at 255 bytes or less.
+- Display time = packet timestamp. Nickname = from your verified announce, or "Unknown" (`ChatTransportEventCoordinator.swift:368-390`).
+- Avoid content that starts with `[FAVORITED]` or `[UNFAVORITED]`. iOS consumes these as favorite notifications and does not show them (`ChatPrivateConversationCoordinator.swift:980-983`).
+
+**Acks:**
+- On every privateMessage it accepts, iOS sends `delivered(messageID)` automatically (`ChatTransportEventCoordinator.swift:391`, `BLEService+MessagingAPI.swift:741-749`).
+- It sends `readReceipt(messageID)` only if the chat is open and read receipts are on (`ChatPrivateConversationCoordinator.swift:1022-1035`, `BLEService+MessagingAPI.swift:411-419`).
+- iOS keeps each outgoing DM in its router outbox **until a delivered or read ack arrives**. It resends with the same ID after a new handshake or reconnect, and can fail over to other transports (`MessageRouter.swift:288-311, 1333-1378`). **If no ack is sent, nothing breaks.** The iOS message stays at "sent", and resends arrive, which you must dedup by ID. Sending `03 ‖ id` stops this.
+
+### 12.6 Things that make iOS drop or refuse
+
+- The static key in msg2 or msg3 does not hash to your senderID: terminal failure (§12.1).
+- Wrong or missing recipient on 0x10 or 0x11: ignored (§12.3).
+- The timestamp is outside ±120 s: dropped at ingress, as for every packet (§9).
+- msg1 is not exactly 32 bytes while iOS already has a session with you: treated as non-initial and ignored (`NSM:656-667`). Keep the msg1 payload empty.
+- More than 10 handshake messages per minute per peer: rejected (§12.2).
+- 0x11 while iOS has no session: dropped, and iOS initiates a handshake. The message is lost unless iOS is between msg2 and msg3, where up to 4 packets are deferred for 20 s (`NPH:74-85, 261-280`). **Send DMs only after msg3 is sent or received.** If a message is lost, resend it after the new handshake with the same ID.
+- A bad tag, a replay or an oversized ciphertext is dropped silently. The session stays (`NPH:339-360`).
+- A sender blocked by the user: dropped (`ChatTransportEventCoordinator.swift:372-375`).
+- **Capabilities:** a peer with no TLV 0x05 gets no automatic handshake on announce, unless iOS holds courier mail (§12.2). The user can still open a DM from the peer list. Opening the DM triggers XX if the peer is connected or reachable. Text DMs need no capability bit. **UNCONFIRMED:** that no UI path hides the DM option for a peer without capabilities. Nothing found that gates it.
+- iOS sends DMs over BLE only if the peer is connected or reachable (verified announce, §1). Otherwise the router queues them (`bitchat/Services/MessageRouter.swift:288-345`).
+
+### 12.7 Test vectors
+
+| File | Covers | Bitchat-specific? |
+|---|---|---|
+| `bitchatTests/Noise/NoiseTestVectors.json` | 2 standard cacophony-style `Noise_XX_25519_ChaChaPoly_SHA256` vectors: fixed static and ephemeral keys, **non-empty prologue and payloads**, msg1-3 ciphertexts, handshake hash (vector 1 only), then 3 transport messages with the **implicit** nonce. The responder sends first after the handshake (`NoiseProtocolTests.swift:855-893`) | **No.** Tests X25519, HKDF, ChaChaPoly and the XX state machine byte-exact. It does not test the 4-byte nonce prefix, the empty prologue or the framing |
+| `docs/wire-format-test-vectors.json` `noisePayload.cases` | type byte + body for 0x01, 0x02, 0x03, 0x20, 0x21 | yes (plaintext only) |
+| `docs/wire-format-test-vectors.json` `privateMessagePacket` | TLV body: ID `msg-vec-0001`, content `hello from bitchat` → `000c6d73672d7665632d30303031011268656c6c6f2066726f6d2062697463686174` | yes |
+| `docs/wire-format-test-vectors.json` `authenticatedPeerStatePacket` | 0x21 body (caps 896, key `2152f8d1…db12`) | yes |
+| `docs/courier-test-vectors.json` | Courier envelope TLV, tag and signing. Not used for DMs | no |
+
+**No official vector covers the bitchat transport framing** (4-byte BE nonce prefix, empty AD, 0x10/0x11 frames). The walk-through below fills this gap. It was **derived, not taken from iOS**: a stdlib-only Python reference of the code cited above, which first reproduces both `NoiseTestVectors.json` vectors byte-exact (handshake messages, handshake hash and transport ciphertexts).
+
+### 12.8 Hex walk-through (derived)
+
+Synthetic keys (X25519 private scalars before clamping): iOS static `11`x32, iOS ephemeral `22`x32, Flipper static `33`x32, Flipper ephemeral `44`x32. iOS initiates and the Flipper responds. Prologue and payloads are empty. ts = 1764460800000 (`0x0000019ad20f2800`).
+
+```
+iOS  static pub  7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13  peerID d19bf3f082782c87
+Flp  static pub  7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14  peerID 19bd195f8fa9ecb9
+msg1 (32)  0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20
+msg2 (96)  ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b   e_r
+           5cda1c2d8029877d73fad62823946ccd0c5da35c129100f43d33a59cf19ea8fc
+           dcc0e3e57a6099ef8d8c471633442810                                   enc(s_r)+tag
+           a99edb7da3ca516b038ed0156b450aa1                                   enc("")=tag
+msg3 (64)  f4e4988e97bdcbf0f799d02dd2242624bda72d200e97e322c4f723213896a31e
+           b29e17e6915bc06de3d67746da5395fe                                   enc(s_i)+tag
+           08bd7194f8e61f2eca7b0de2e0dfa87d                                   enc("")=tag
+handshake hash  0e8437c2e82def6ded29eb65663dc6e025716aca43a16a2a8a8a8f1d421c64d4
+k1 (iOS->Flp)   141399b149034c671cc52b0ec1fcb71262d7ad66908d693bebe61b7b96344a35
+k2 (Flp->iOS)   60527cc7e2d79cdaddd51660085b843ccd6f6c53947fc6c3cf13a11b0eb9af74
+```
+
+msg1 frame, iOS → Flipper. It is 62 B, and iOS pads it to 256 on the wire with `c2` x 194:
+```
+01 10 07 0000019ad20f2800 01 0020 d19bf3f082782c87 19bd195f8fa9ecb9 <msg1>
+```
+msg2 frame, Flipper → iOS (126 B, unpadded): `01 10 07 0000019ad20f2864 01 0060 19bd195f8fa9ecb9 d19bf3f082782c87 <msg2>`.
+
+**Private message frame, Flipper → iOS**: ID `msg-vec-0001`, text `hi from flipper`, Flipper send nonce 0, key k2, ts + 1000:
+```
+plaintext (32): 01 | 00 0c 6d73672d7665632d30303031 | 01 0f 68692066726f6d20666c6970706572
+                typ  tag len "msg-vec-0001"            tag len "hi from flipper"
+
+frame (82 B):
+01 11 07 0000019ad20f2be8 01 0034 19bd195f8fa9ecb9 d19bf3f082782c87
+ver typ ttl timestamp      flg len  sender(Flp)      recipient(iOS)
+00000000                                                          nonce BE32 = 0
+799e0025d98101ecd53264a70ad3dd47661279fbcf4efc464f0e3e24348d3dc4  ciphertext (32)
+de67412ea731d12a6c9473f485e4a78c                                  Poly1305 tag
+```
+**Delivered ack, iOS → Flipper** (iOS send nonce 0, key k1, ts + 1100): plaintext `03 6d73672d7665632d30303031`. Frame (63 B, 256 on the wire):
+`01 11 07 0000019ad20f2c4c 01 0021 d19bf3f082782c87 19bd195f8fa9ecb9 00000000 242bcbc7ac0db4f469d3ef87ede431e13a179fc0e4ff87bcccb7173edc`.
+
+In real traffic, iOS's first k1 message is usually 0x21 peer state, not the ack (§12.5). Nonces still start at 0 in each direction.
+
+### 12.9 Minimal Flipper implementation checklist
+
+1. **Crypto primitives.** X25519 (`crypto_x25519`), ChaCha20-Poly1305 IETF (`crypto_aead_init_ietf`, a fresh context per message), and SHA-256 + HMAC-SHA256 (mbedtls). Build the Noise HKDF on top. Gate: both `NoiseTestVectors.json` vectors byte-exact. This needs prologue and payload support in the test harness only.
+2. **Static key.** Reuse the persisted X25519 key from TLV 0x02. peerID = SHA-256(pub)[0..8] (§2).
+3. **XX responder.** Per peer (1-2 slots), keep `{state, h, ck, k, n, e_priv, re, rs}`. On 0x10 with recipient = me: if the payload is 32 B, (re)start as responder and send msg2 (empty payload). If the payload is 64 B and you are waiting for msg3, finish, check `SHA-256(rs)[0..8] == senderID`, split, and set the send key to **k2** and the receive key to **k1**. Drop the state after 20 s without msg3.
+4. **XX initiator (optional, for Flipper-first DMs).** Send msg1 (32 B). On msg2, send msg3. send = **k1**, receive = **k2**. Time out after 10 s. On crossed msg1s, the lower peer ID stays initiator.
+5. **Framing.** 0x10/0x11 frames: v1, TTL 7, flags 0x01, recipient = peer, unsigned, unpadded. RX: unpad, reassemble fragments of type 0x10/0x11, drop if recipient != me.
+6. **Transport.** TX: `BE32(n) ‖ AEAD(k_send, 00000000‖LE64(n), pt, ad="")`, then n++. RX: read n from the prefix, reject if it has been seen or is too old (a 64-bit bitmap window is enough), open with AD empty, then mark n as seen.
+7. **privateMessage RX.** Type 0x01 → parse TLV 00/01, dedup by ID, show it. Then send `03 ‖ id` (delivered).
+8. **privateMessage TX.** `01 ‖ 00 len id ‖ 01 len text` (text <= 255 B, unique ID such as a UUID string). Keep it until 0x03 or 0x02 arrives. Resend it with the same ID after a new handshake.
+9. **Ignore** 0x21, 0x22 and the other types. Ignore 0x02 or show "read".
+10. **Session lifetime.** RAM only. After a reboot there is no session; iOS's next 0x11 triggers its handshake, or the Flipper initiates. No rekey logic is needed on the Flipper: accept iOS's fresh msg1.
+
+## 13. Minimal implementation checklist (build order)
 
 1. **Identity.** On first boot, generate an Ed25519 seed and an X25519 keypair, and persist both to the SD card. peerID = SHA-256(x25519_pub)[0..8]. Test against the `peerID` vector. Crypto pitfall: the library must be **SHA-512 Ed25519 (RFC 8032)**. For example, Monocypher's default `crypto_eddsa_*` uses BLAKE2b; use its optional `monocypher-ed25519` (**verify with the vectors**).
 2. **Clock.** Get UTC ms from the RTC plus a configurable offset. Optionally learn the offset from incoming iPhone timestamps. Without this, nothing is accepted (±120 s).
@@ -206,4 +407,4 @@ The repo tests check signatures with `isValidSignature` (`localPackages/BitFound
 9. **Send announce.** v1, type 0x01, TTL 7, no recipient, TLV 01/02/03, signed, unpadded, uncompressed. Send it when the CCCD is enabled and every 5-15 s. Notify it in `MTU-3` pieces back-to-back. Expect an iOS announce-back as the success signal: the Flipper appears in the iPhone peer list.
 10. **Send public message.** v1, type 0x02, TTL 7, payload UTF-8 (< 100 B is safe on all paths), signed.
 11. **Receive public message.** UTF-8 payload, time = header timestamp, nickname from the stored announce. Then add raw DEFLATE inflate for flag 0x04 (messages >= 100 B).
-12. **Later.** Ed25519 verify of iPhone packets, LEAVE (0x03) on exit, central role, and Noise (needs X25519, ChaChaPoly, SHA-256 and the Noise XX state machine; out of scope).
+12. **Later.** Ed25519 verify of iPhone packets, LEAVE (0x03) on exit, central role, and Noise private chat (build order in §12.9).

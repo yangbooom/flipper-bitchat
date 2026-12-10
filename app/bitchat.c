@@ -1,7 +1,8 @@
 // bitchat peripheral: the phone connects, both sides announce, public messages go both ways.
 // every received frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging.
 // keys: up/down scroll, left/right pick a preset, ok opens the keyboard with it (send as is or
-// type over it), back quits
+// type over it), long ok does the same for a private message to the phone that opened a private
+// chat with us, back quits
 #include <furi.h>
 #include <gui/gui.h>
 #include <gui/view_dispatcher.h>
@@ -9,11 +10,13 @@
 #include <input/input.h>
 #include <bt/bt_service/bt.h>
 #include <furi_hal_bt.h>
+#include <furi_hal_random.h>
 #include <furi_hal_rtc.h>
 #include <furi_hal_version.h>
 #include <storage/storage.h>
 #include <string.h>
 
+#include "dm.h"
 #include "ident.h"
 #include "proto.h"
 #include "svc.h"
@@ -72,6 +75,12 @@ typedef struct {
     View* chat;
     TextInput* keyboard;
     char draft[DRAFT_LEN];
+    bool draft_dm;
+    char dm_header[40];
+    BcDm dm;
+    uint32_t dm_seen[8]; // message ids, iOS resends until it gets our delivered ack
+    uint8_t dm_seen_next;
+    uint8_t dm_buf[BC_ASM_MAX];
     RxItem* item;
     uint32_t tokens_ms; // send budget, in ms of refill: BURST * REFILL_MS when full
     uint32_t tokens_at; // tick of the last refill
@@ -252,6 +261,83 @@ static void handle_fragment(App* app, const BcFrame* f) {
     dispatch(app, app->assembly.buf, &inner); // never recurses again: inner is no fragment
 }
 
+static uint32_t id_hash(const uint8_t* id, size_t len) {
+    uint32_t h = 2166136261u;
+    for(size_t i = 0; i < len; i++) h = (h ^ id[i]) * 16777619u;
+    return h;
+}
+
+// sealed into a 0x11 frame to the session peer
+static bool dm_send(App* app, const uint8_t* pt, size_t len) {
+    uint8_t* sealed = app->dm_buf;
+    size_t n = bc_dm_seal(&app->dm, pt, len, sealed, 300);
+    if(!n) return false;
+    size_t fl = bc_frame_build_directed(
+        BC_NOISE_ENCRYPTED, bc_clock_now_ms(&app->clock), app->ident.peer_id, app->dm.peer, sealed,
+        n, app->tx, sizeof(app->tx));
+    return fl && bc_profile_send(app->profile, app->tx, fl);
+}
+
+// PROTOCOL.md 12: iOS initiates, the Flipper responds with msg2 and waits for msg3
+static void handle_handshake(App* app, const BcFrame* f) {
+    uint8_t e_sk[32], msg2[96];
+    furi_hal_random_fill_buf(e_sk, sizeof(e_sk));
+    int n = bc_dm_handshake(
+        &app->dm, app->ident.noise_sk, e_sk, f->sender, f->payload, f->payload_len, msg2,
+        sizeof(msg2));
+    memset(e_sk, 0, sizeof(e_sk)); // copied into the handshake state
+    if(n < 0) {
+        add_line(app, "DM handshake refused");
+        return;
+    }
+    if(n > 0) {
+        size_t fl = bc_frame_build_directed(
+            BC_NOISE_HANDSHAKE, bc_clock_now_ms(&app->clock), app->ident.peer_id, f->sender, msg2,
+            n, app->tx, sizeof(app->tx));
+        if(!fl || !bc_profile_send(app->profile, app->tx, fl)) add_line(app, "DM send failed");
+        return;
+    }
+    add_line(app, "DM open with %s", nick_of(app, f->sender));
+}
+
+static void handle_encrypted(App* app, const BcFrame* f) {
+    if(app->dm.state != BcDmReady || memcmp(f->sender, app->dm.peer, BC_ID_LEN) != 0) {
+        FURI_LOG_D(TAG, "0x11 without a session"); // iOS re-handshakes on its own
+        return;
+    }
+    uint8_t* pt = app->plain;
+    int n = bc_dm_open(&app->dm, f->payload, f->payload_len, pt, sizeof(app->plain));
+    if(n < 1) {
+        FURI_LOG_W(TAG, "0x11 does not open");
+        return;
+    }
+    if(pt[0] == BC_DM_PRIVATE) {
+        const uint8_t *id, *text;
+        size_t id_len, text_len;
+        if(!bc_dm_parse(pt + 1, n - 1, &id, &id_len, &text, &text_len)) {
+            add_line(app, "DM bad message");
+            return;
+        }
+        uint32_t h = id_hash(id, id_len);
+        bool seen = false;
+        for(size_t i = 0; i < COUNT_OF(app->dm_seen); i++) seen |= app->dm_seen[i] == h;
+        if(!seen) {
+            app->dm_seen[app->dm_seen_next] = h;
+            app->dm_seen_next = (app->dm_seen_next + 1) % COUNT_OF(app->dm_seen);
+            add_line(app, "[DM] %s: %.*s", nick_of(app, f->sender), (int)text_len, text);
+        }
+        // ack every copy: iOS resends until one arrives
+        uint8_t ack[1 + 255];
+        ack[0] = BC_DM_DELIVERED;
+        memcpy(&ack[1], id, id_len);
+        if(!dm_send(app, ack, 1 + id_len)) FURI_LOG_W(TAG, "ack not sent");
+    } else if(pt[0] == BC_DM_DELIVERED || pt[0] == BC_DM_READ) {
+        add_line(app, "[DM] %s", pt[0] == BC_DM_READ ? "read" : "delivered");
+    } else {
+        FURI_LOG_D(TAG, "DM payload type %02x ignored", pt[0]);
+    }
+}
+
 static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
     if(memcmp(frame->sender, app->ident.peer_id, BC_ID_LEN) == 0) return; // our own, relayed back
     BcFrame f = *frame;
@@ -302,6 +388,15 @@ static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
     }
     case BC_TYPE_FRAGMENT:
         handle_fragment(app, &f);
+        break;
+    case BC_NOISE_HANDSHAKE:
+    case BC_NOISE_ENCRYPTED:
+        if(!f.recipient || memcmp(f.recipient, app->ident.peer_id, BC_ID_LEN) != 0) break;
+        if(f.type == BC_NOISE_HANDSHAKE) {
+            handle_handshake(app, &f);
+        } else {
+            handle_encrypted(app, &f);
+        }
         break;
     default: // sync requests, prekey bundles, ...: nothing to show
         FURI_LOG_D(TAG, "%s from %s", bc_type_name(f.type), nick_of(app, f.sender));
@@ -419,6 +514,31 @@ static void redraw(App* app) {
     view_commit_model(app->chat, true);
 }
 
+// PROTOCOL.md 12.5: a fresh uuid string as the message id, text <= 255 bytes.
+// ponytail: no outbox, a DM sent while the session is down is lost; iOS keeps its own until acked
+static void send_dm(App* app, const char* text) {
+    if(app->dm.state != BcDmReady) {
+        add_line(app, "no private chat: open one from the phone");
+        return;
+    }
+    uint8_t r[16];
+    furi_hal_random_fill_buf(r, sizeof(r));
+    r[6] = (r[6] & 0x0F) | 0x40; // uuid v4
+    r[8] = (r[8] & 0x3F) | 0x80;
+    char id[37];
+    snprintf(
+        id, sizeof(id), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", r[0],
+        r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14],
+        r[15]);
+    uint8_t pt[1 + 2 + 36 + 2 + DRAFT_LEN];
+    size_t n = bc_dm_message(id, text, pt, sizeof(pt));
+    if(!n || !dm_send(app, pt, n)) {
+        add_line(app, "DM send failed");
+        return;
+    }
+    add_line(app, "[DM] me: %s", text);
+}
+
 // the keyboard has no space key ('_' long-pressed gives one): in chat '_' is a space
 static void on_typed(void* ctx) {
     App* app = ctx;
@@ -427,24 +547,34 @@ static void on_typed(void* ctx) {
     }
     char* t = app->draft;
     while(*t == ' ') t++;
-    if(*t) send_message(app, t);
+    if(*t) app->draft_dm ? send_dm(app, t) : send_message(app, t);
     view_dispatcher_switch_to_view(app->vd, ViewChat);
 }
 
 static bool on_chat_input(InputEvent* ev, void* ctx) {
     App* app = ctx;
-    if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return false;
+    bool long_ok = ev->type == InputTypeLong && ev->key == InputKeyOk;
+    if(ev->type != InputTypeShort && ev->type != InputTypeRepeat && !long_ok) return false;
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     if(ev->key == InputKeyUp && app->scroll + VISIBLE < app->row_count) app->scroll++;
     if(ev->key == InputKeyDown && app->scroll) app->scroll--;
     furi_mutex_release(app->mutex);
     if(ev->key == InputKeyLeft) app->preset = (app->preset + PRESETS - 1) % PRESETS;
     if(ev->key == InputKeyRight) app->preset = (app->preset + 1) % PRESETS;
-    if(ev->type == InputTypeShort && ev->key == InputKeyOk) {
+    if((ev->type == InputTypeShort && ev->key == InputKeyOk) || long_ok) {
         // the preset as default text: ok on "save" sends it, the first key typed replaces it
+        app->draft_dm = long_ok;
+        if(long_ok && app->dm.state != BcDmReady) {
+            add_line(app, "no private chat: open one from the phone");
+            redraw(app);
+            return true;
+        }
         strlcpy(app->draft, presets[app->preset], sizeof(app->draft));
         text_input_reset(app->keyboard);
-        text_input_set_header_text(app->keyboard, "message (_ = space)");
+        snprintf(
+            app->dm_header, sizeof(app->dm_header), "%s%s (_ = space)", long_ok ? "DM " : "",
+            long_ok ? nick_of(app, app->dm.peer) : "public");
+        text_input_set_header_text(app->keyboard, app->dm_header);
         text_input_set_result_callback(
             app->keyboard, on_typed, app, app->draft, sizeof(app->draft), true);
         view_dispatcher_switch_to_view(app->vd, ViewKeyboard);
@@ -558,6 +688,7 @@ int32_t bitchat_main(void* p) {
     free(app->item);
     free(app->ble_item);
     memset(&app->ident, 0, sizeof(app->ident)); // secret keys
+    memset(&app->dm, 0, sizeof(app->dm));
     furi_message_queue_free(app->rx);
     furi_mutex_free(app->mutex);
     free(app);

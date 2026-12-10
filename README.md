@@ -14,7 +14,8 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 | 3. Identity (X25519 + Ed25519 on SD) and UTC clock | done |
 | 4. Announce: show up as a peer on the phone | done |
 | 5. Send and receive public messages (fragments, inflate) | done |
-| 6. Relay, private chats (Noise) | later |
+| 6. Private chats (Noise XX, as responder) | done |
+| 7. Relay (needs more than one link) | later |
 
 Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -27,6 +28,9 @@ Expects `../flipper-ble-scanner` next to this repo, already built (`./build.sh` 
 ./build.sh launch   # install to Apps > Bluetooth and start it
 cc -I app tools/adv_test.c -o /tmp/adv_test && /tmp/adv_test   # host check of the adv parser
 cc -I app -I tools app/proto.c app/lib/monocypher/*.c app/lib/uzlib/*.c tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test   # wire format + crypto vs bitchat vectors
+cc -I app -I tools app/noise.c app/lib/monocypher/monocypher.c tools/noise_test.c -o /tmp/noise_test && /tmp/noise_test   # noise xx vs cacophony
+cc -I app -I tools app/dm.c app/noise.c app/proto.c app/lib/monocypher/*.c app/lib/uzlib/*.c tools/dm_test.c -o /tmp/dm_test && /tmp/dm_test   # private chat vs PROTOCOL.md 12.8
+python3 tools/noise_ref.py ../bitchat/bitchatTests/Noise/NoiseTestVectors.json   # independent python reference
 ```
 
 Open bitchat on the iPhone and keep it in the foreground: in the background iOS moves service UUIDs
