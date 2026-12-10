@@ -1,0 +1,11 @@
+App(
+    appid="bitchat",
+    name="bitchat",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="bitchat_main",
+    requires=["gui"],
+    stack_size=3 * 1024,
+    fap_category="Bluetooth",
+    fap_version="0.1",
+    fap_description="bitchat BLE mesh peer. Needs the patched Momentum firmware with the full BLE stack (see flipper-ble-scanner).",
+)
