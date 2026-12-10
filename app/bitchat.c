@@ -107,7 +107,9 @@ static const char* check_announce(App* app, const uint8_t* raw, const BcFrame* f
 }
 
 // pins are never evicted during a run: a new peer could otherwise push one out and re-pin its id
-// with another key. a full table refuses new peers instead
+// with another key. a full table refuses new peers instead (fails closed).
+// ponytail: someone in range with 16 fresh key pairs can fill it until the app restarts. any
+// bounded pin table trades this against re-pinning; persist pins with lru display slots if it bites
 static bool remember_nick(App* app, const uint8_t* id, const BcAnnounce* a) {
     Nick* slot = find_nick(app, id);
     for(size_t i = 0; i < NICKS && !slot; i++) {
