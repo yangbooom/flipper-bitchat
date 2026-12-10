@@ -90,9 +90,11 @@ static void remember_nick(App* app, const uint8_t* id, const BcAnnounce* a) {
         app->nick_next = (app->nick_next + 1) % NICKS;
     }
     memcpy(slot->id, id, BC_ID_LEN);
-    size_t n = MIN(a->nick_len, sizeof(slot->nick) - 1);
-    memcpy(slot->nick, a->nick, n);
-    slot->nick[n] = 0;
+    // "~" marks a nick taken from an unverified announce
+    slot->nick[0] = '~';
+    size_t n = MIN(a->nick_len, sizeof(slot->nick) - 2);
+    memcpy(&slot->nick[1], a->nick, n);
+    slot->nick[n + 1] = 0;
 }
 
 static void log_frame(App* app, const uint8_t* data, size_t len) {
@@ -122,6 +124,8 @@ static void handle_frame(App* app, const uint8_t* data, size_t len) {
         if(f.flags & BC_FLAG_COMPRESSED) {
             add_line(app, "ANN compressed (todo)");
         } else if(bc_announce_parse(f.payload, f.payload_len, &a)) {
+            // ponytail: unverified, anyone nearby can claim any nick. milestone 3 adds SHA-256
+            // (peerID == sha256(noise key)[0..8]) and Ed25519 verify with first-key pinning, like iOS
             remember_nick(app, f.sender, &a);
             add_line(app, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
         } else {
