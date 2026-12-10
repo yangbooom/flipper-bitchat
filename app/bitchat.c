@@ -38,6 +38,12 @@ typedef struct {
 } Nick;
 
 typedef struct {
+    uint8_t sender[BC_ID_LEN];
+    uint64_t timestamp;
+    uint8_t type;
+} Seen;
+
+typedef struct {
     FuriMutex* mutex;
     FuriMessageQueue* rx;
     uint32_t rx_dropped;
@@ -48,7 +54,7 @@ typedef struct {
     uint8_t row_next, row_count, scroll;
     uint8_t preset;
     uint64_t last_tx_ts;
-    uint32_t seen[SEEN]; // verified messages, iOS relays copies (PROTOCOL.md 9)
+    Seen seen[SEEN]; // verified messages, iOS relays copies (PROTOCOL.md 9)
     uint8_t seen_next;
     BcAssembly assembly;
     uint8_t plain[BC_ASM_MAX]; // inflated payload
@@ -198,16 +204,13 @@ static void send_announce(App* app) {
     FURI_LOG_I(TAG, "announced as %s (%u B, mtu %u)", nick, (unsigned)len, app->mtu);
 }
 
-static uint32_t seen_key(const BcFrame* f) {
-    uint32_t h = 2166136261u; // fnv-1a over sender, timestamp, type
-    for(int i = 0; i < BC_ID_LEN; i++) h = (h ^ f->sender[i]) * 16777619u;
-    for(int i = 0; i < 8; i++) h = (h ^ (uint8_t)(f->timestamp >> (8 * i))) * 16777619u;
-    return (h ^ f->type) * 16777619u;
-}
-
-static bool seen_before(App* app, uint32_t key) {
+// exact match on sender, timestamp and type, like iOS minus its payload hash
+static bool seen_before(App* app, const BcFrame* f) {
     for(size_t i = 0; i < SEEN; i++) {
-        if(app->seen[i] == key) return true;
+        const Seen* e = &app->seen[i];
+        if(e->type == f->type && e->timestamp == f->timestamp &&
+           memcmp(e->sender, f->sender, BC_ID_LEN) == 0)
+            return true;
     }
     return false;
 }
@@ -265,9 +268,11 @@ static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
             add_line(app, "%s (unverified)", nick_of(app, f.sender));
             break;
         }
-        uint32_t key = seen_key(&f);
-        if(seen_before(app, key)) break; // remembered only once verified: a forgery cannot mask it
-        app->seen[app->seen_next] = key;
+        if(seen_before(app, &f)) break; // remembered only once verified: a forgery cannot mask it
+        Seen* e = &app->seen[app->seen_next];
+        memcpy(e->sender, f.sender, BC_ID_LEN);
+        e->timestamp = f.timestamp;
+        e->type = f.type;
         app->seen_next = (app->seen_next + 1) % SEEN;
         bc_clock_learn(app->storage, &app->clock, f.timestamp);
         add_line(app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 280u), f.payload);
