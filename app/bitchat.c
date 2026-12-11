@@ -77,6 +77,7 @@ typedef struct {
     uint32_t relayed[RELAYED]; // frames forwarded, without their ttl
     uint8_t relayed_next;
     uint32_t relay_count;
+    uint64_t shown; // what the last redraw showed, see on_tick
     uint8_t relay_buf[BC_RX_MAX];
     char rows[ROWS][ROW_LEN];
     uint8_t row_next, row_count, scroll;
@@ -447,10 +448,15 @@ static void relay(App* app, const uint8_t* raw, size_t len, const BcFrame* f, in
         app->relay_buf[2], from ? "to phone" : "to link");
 }
 
-// the link we opened reached the phone that is already connected to us: find another device
+// the link we opened reached the phone that is already connected to us: find another device.
+// the ttl is not signed, so a link's device is fixed by its first verified ttl-7 announce and a
+// later copy with a forged ttl cannot move it
 static void note_direct(App* app, const BcFrame* f, int from) {
+    static const uint8_t none[BC_ID_LEN] = {0};
     if(from < 0 || f->ttl != 7) return; // relayed, not the device at the other end
+    if(memcmp(app->direct[from], none, BC_ID_LEN) != 0) return;
     memcpy(app->direct[from], f->sender, BC_ID_LEN);
+    if(memcmp(app->direct[0], none, BC_ID_LEN) == 0) return;
     if(memcmp(app->direct[0], app->direct[1], BC_ID_LEN) == 0) {
         FURI_LOG_I(TAG, "link: same device as the phone, trying another");
         bc_link_drop(app->link, true);
@@ -736,8 +742,7 @@ static bool on_chat_input(InputEvent* ev, void* ctx) {
         }
     }
     if(ev->key == InputKeyBack) return false; // leaves through the navigation callback
-    redraw(app);
-    return true;
+    return true; // the next tick redraws what changed
 }
 
 static uint32_t back_to_chat(void* ctx) {
@@ -788,7 +793,17 @@ static void on_tick(void* ctx) {
             app->mtu = item->len;
         }
     }
-    redraw(app);
+    // only on change: a draw takes about 5 ms, and an update that lands during one makes
+    // view_port_update wait past its 2 ms ("ViewPort lockup"). after a slow tick (signature
+    // checks) the queued ticks run back to back and would land right in the last draw
+    uint64_t look = app->row_next | app->row_count << 8 | app->scroll << 16 | app->preset << 24 |
+                    (uint64_t)app->bt_status << 32 | (uint64_t)app->subscribed << 40 |
+                    (uint64_t)(app->link_state == BcLinkUp) << 41 |
+                    (uint64_t)app->clock.known << 42;
+    if(look != app->shown) {
+        app->shown = look;
+        redraw(app);
+    }
 }
 
 int32_t bitchat_main(void* p) {
