@@ -15,7 +15,7 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 | 4. Announce: show up as a peer on the phone | done |
 | 5. Send and receive public messages (fragments, inflate) | done |
 | 6. Private chats (Noise XX, either side starts) | done |
-| 7. Relay (needs more than one link) | in progress |
+| 7. Relay: a second link to another device, frames forwarded between the two | done |
 
 Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -34,9 +34,12 @@ On the keyboard:
 - To type your own text, type over the preset. The keyboard has no space key: type `_` and it is sent as a space.
 - Back returns to the chat without sending.
 
+The title bar shows `linked` when a phone uses the Flipper's GATT server. It shows `+1` when the Flipper has also connected to a second bitchat device. With two links, the Flipper relays between them. The second link needs ST's full BLE stack.
+
 What the chat shows:
 - `nick: text`: a public message. `nick (unverified)`: a message whose signature does not match the key in the sender's announce, or whose sender has not announced; its text is not shown.
 - `[DM] nick: text`: a private message to you. Only peers that announced themselves can open a private chat. `[DM] me > nick: text`: one you sent. `[DM] delivered` / `[DM] read`: acks from the other side.
+- `relay link up` / `relay link down`: the second link.
 - `DM: connecting to nick`: there was no session with that peer, so the Flipper started a handshake. The message goes out when the handshake completes, or `nick did not answer` shows after 10 s.
 
 Limits:

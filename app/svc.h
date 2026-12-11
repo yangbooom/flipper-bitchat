@@ -12,8 +12,13 @@ typedef enum {
     BcSvcEventMtu, // len: negotiated ATT MTU
 } BcSvcEventType;
 
-/** runs on the ble event thread: copy what you need, return fast */
-typedef void (*BcSvcCallback)(BcSvcEventType type, const uint8_t* data, size_t len, void* ctx);
+/** runs on the ble event thread: copy what you need, return fast. conn: the link it came on */
+typedef void (*BcSvcCallback)(
+    BcSvcEventType type,
+    uint16_t conn,
+    const uint8_t* data,
+    size_t len,
+    void* ctx);
 
 typedef struct {
     BcSvcCallback callback;

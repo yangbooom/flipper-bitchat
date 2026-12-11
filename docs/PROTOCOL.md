@@ -24,7 +24,8 @@ All multi-byte integers are big-endian, except the PeerCapabilities bitfield (li
 | Fragment TX | No | Keep own frames under `MTU-3`, or split one frame across notifications (§8). |
 | Raw DEFLATE inflate (RFC 1951) | Needed for RX of messages >= 100 B | Sender never needs to compress. |
 | Wall clock within +/-120 s of UTC | **Yes** | Hard drop otherwise (§9). |
-| Noise, REQUEST_SYNC, prekeys, relay | No | Ignore safely (§10). |
+| Noise, REQUEST_SYNC, prekeys | No | Ignore safely (§10). Noise for private chats: §12. |
+| Relay | No | Only useful with two links at once (§14). |
 
 ## 1. ANNOUNCE (type 0x01)
 
@@ -155,7 +156,7 @@ On discovery, iOS checks for `.write` (warns if missing) and needs `.notify` to 
 
 ## 9. TTL, timestamps, dedup, clock skew
 
-- TTL: iOS originates packets with TTL **7** (`TC:8`, `BLEService.swift:32`). Use 7 for announces (direct-announce detection, §1) and for messages. REQUEST_SYNC is always TTL 0 (`BLEService+BoardAndNoiseHandlers.swift:60`). The Flipper does not need to relay.
+- TTL: iOS originates packets with TTL **7** (`TC:8`, `BLEService.swift:32`). Use 7 for announces (direct-announce detection, §1) and for messages. REQUEST_SYNC is always TTL 0 (`BLEService+BoardAndNoiseHandlers.swift:60`). A node with one link does not need to relay (§14).
 - Timestamp: **u64 milliseconds since the Unix epoch, UTC** (`BLEService+MessagingAPI.swift:856`, `BLEReceivePipeline.swift:176`).
 - **Clock-skew gate (hard):** every live packet (not RSR) must satisfy `|ts - now| <= 120000 ms`, or iOS drops it at ingress (`BLE/BLEIngressLinkRegistry.swift:278-303`, `TC:16`). This applies to announces, messages, and the inner packet after reassembly (`BLEFragmentHandler.swift:143`). Further checks: announce not older than 900 s (`BLEAnnounceHandlingPolicy.swift:41`, `BLEReceivePipeline.swift:164`), and broadcast message not older than 6 h (`BLEPublicMessageHandler.swift:180-191`, `TC:431`).
 - **Flipper RTC is local time with no time zone.** You need a UTC offset setting, or you can learn the offset from the timestamp of the first iPhone packet. Keep a calibration knob.
@@ -408,3 +409,45 @@ In real traffic, iOS's first k1 message is usually 0x21 peer state, not the ack 
 10. **Send public message.** v1, type 0x02, TTL 7, payload UTF-8 (< 100 B is safe on all paths), signed.
 11. **Receive public message.** UTF-8 payload, time = header timestamp, nickname from the stored announce. Then add raw DEFLATE inflate for flag 0x04 (messages >= 100 B).
 12. **Later.** Ed25519 verify of iPhone packets, LEAVE (0x03) on exit, central role, and Noise private chat (build order in §12.9).
+
+## 14. Relay
+
+A relay forwards frames between links. It is useful only when the node has two links or more. Each link must go to a different device.
+
+### 14.1 What iOS relays
+
+Source: `RelayController.decide` (`bitchat/Services/RelayController.swift`), called from `scheduleRelayIfNeeded` (`BLEService+LinkEventsAndReception.swift:1153-1193`) after the type handlers.
+
+- **Never relayed:**
+  - REQUEST_SYNC (0x21), which is link-local.
+  - Frames with TTL <= 1.
+  - Frames from yourself.
+  - Frames whose recipient is yourself.
+- **Unknown types are dropped and not relayed.** Invalid content is not relayed either: iOS skips the relay step for a bad board post, a forged leave, and similar (`:1072-1116`).
+- **New TTL:** `min(ttl, 7) - 1`. The TTL is not covered by the signature (§3), so the frame stays valid.
+- **Handshakes (0x10), directed fragments and directed 0x11:** always relayed after a jitter of 10-35 ms (handshakes) or 20-60 ms.
+- **Fragments:** relayed one by one with the fragment TTL cap: 7 on a sparse mesh, 5 when the node has 6 or more links. The next hop reassembles them.
+- **Broadcasts on a sparse mesh (2 links or fewer):** relayed at the full incoming TTL, after a jitter of 10-40 ms. Denser meshes clamp the TTL to 5-6 and wait longer, so that a duplicate can cancel the relay.
+- **Dedup:** the dedup key of §9. A copy that arrives again is not relayed again.
+
+### 14.2 Flipper: two links
+
+The Flipper's GATT server takes one phone (its own advertising stops after the first connection). The second link is outgoing:
+- The Flipper scans for the bitchat service UUID and connects as a central (full BLE stack only).
+- It discovers the characteristic and its descriptors, then writes `0x0001` to the CCCD.
+  - **macOS puts other descriptors before the CCCD.** On macOS, `value handle + 1` answers ATT error 0x03 (write not permitted).
+- It writes frames without response, in `MTU - 3` pieces. iOS joins the pieces per central (`pendingWriteBuffers`, `BLEService+LinkLayerPeripheralRole.swift:276`).
+- **Notifications over 251 bytes** (MTU 414) reach the ST stack's host only as `ACI_GATT_NOTIFICATION_EXT` events, in pieces with an offset. Enable them with `aci_gatt_set_event_mask` (bit `0x00400000`), and restore the mask on exit.
+- **The peer also uses the Flipper's GATT server over the same link.** macOS subscribes and writes frames to the Flipper's characteristic over the connection that the Flipper opened. Writes arrive with the connection handle of the outgoing link: count them as that link.
+- **Same device on both links:** iOS sends its own announce with TTL 7 only to its direct neighbours (§1). If the TTL-7 announces on both links have the same sender, the second link reached the phone again. Drop it and avoid that address for a few minutes.
+
+### 14.3 Flipper relay rules
+
+The Flipper relays only to the link the frame did not come from. It relays these frames:
+- A verified announce or a verified public message.
+- Every fragment, as it arrives.
+- 0x10 and 0x11 frames for another recipient. They are sealed and the Flipper cannot check them, so like iOS it forwards them as they are.
+
+It does not relay other types. There is no jitter. Dedup is an FNV-1a hash of the wire frame with the TTL byte set to 0, over the last 64 relayed frames.
+
+Tested live: the iPhone was on the GATT server and the Mac on the outgoing link. Each device's TTL-7 announces reached the other with TTL 6. A public message from the Mac was verified, shown and relayed to the iPhone with TTL 6.

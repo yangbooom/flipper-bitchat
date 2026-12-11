@@ -18,6 +18,7 @@
 
 #include "dm.h"
 #include "ident.h"
+#include "link.h"
 #include "proto.h"
 #include "svc.h"
 
@@ -41,8 +42,12 @@ enum { ViewChat, ViewKeyboard, ViewPeers };
 #define LOG_PATH   APP_DATA_PATH("rx.log")
 #define KEYS_PATH  APP_DATA_PATH(".bt.keys")
 
+#define RX_LINK_DOWN 0x80 // RxItem type beside the BcSvcEventType values
+#define RELAYED      64
+
 typedef struct {
-    BcSvcEventType type;
+    uint8_t type;
+    uint8_t link; // 0: the phone on our gatt server, 1: the device we connected to
     uint16_t len;
     uint8_t data[BC_RX_MAX];
 } RxItem;
@@ -66,6 +71,13 @@ typedef struct {
     BtStatus bt_status;
     uint16_t mtu;
     bool subscribed;
+    BcLink* link;
+    BcLinkState link_state;
+    uint8_t direct[2][BC_ID_LEN]; // the device at the other end of each link, by its ttl 7 announce
+    uint32_t relayed[RELAYED]; // frames forwarded, without their ttl
+    uint8_t relayed_next;
+    uint32_t relay_count;
+    uint8_t relay_buf[BC_RX_MAX];
     char rows[ROWS][ROW_LEN];
     uint8_t row_next, row_count, scroll;
     uint8_t preset;
@@ -111,13 +123,41 @@ typedef struct {
 } App;
 
 // ble event thread
-static void on_svc(BcSvcEventType type, const uint8_t* data, size_t len, void* ctx) {
+static void on_svc(BcSvcEventType type, uint16_t conn, const uint8_t* data, size_t len, void* ctx) {
     App* app = ctx;
+    // the device we connected to may use our gatt server too: that is still the relay link.
+    // ponytail: its subscription is then taken as the phone's; harmless, it dedups our copies
+    bool via_link = app->link && conn == bc_link_conn(app->link);
+    if(via_link && type != BcSvcEventFrame) return;
     RxItem* item = app->ble_item;
     item->type = type;
+    item->link = via_link;
     item->len = len;
     if(data) memcpy(item->data, data, MIN(len, sizeof(item->data)));
     if(furi_message_queue_put(app->rx, item, 0) != FuriStatusOk) app->rx_dropped++;
+}
+
+// ble event thread too, same as on_svc
+static void on_link(const uint8_t* frame, size_t len, void* ctx) {
+    App* app = ctx;
+    RxItem* item = app->ble_item;
+    item->type = len ? BcSvcEventFrame : RX_LINK_DOWN;
+    item->link = 1;
+    item->len = MIN(len, sizeof(item->data));
+    if(len) memcpy(item->data, frame, item->len);
+    if(furi_message_queue_put(app->rx, item, 0) != FuriStatusOk) app->rx_dropped++;
+}
+
+// own frames go out on every link
+static bool send_all(App* app, const uint8_t* frame, size_t len) {
+    bool ok = false;
+    if(app->subscribed) ok |= bc_profile_send(app->profile, frame, len);
+    if(bc_link_state(app->link) == BcLinkUp) ok |= bc_link_send(app->link, frame, len);
+    return ok;
+}
+
+static bool connected(App* app) {
+    return app->subscribed || bc_link_state(app->link) == BcLinkUp;
 }
 
 static void on_bt_status(BtStatus status, void* ctx) {
@@ -238,7 +278,7 @@ static void send_announce(App* app) {
     size_t len = bc_frame_build(
         BC_TYPE_ANNOUNCE, bc_clock_now_ms(&app->clock), app->ident.peer_id, payload, plen,
         app->ident.sign_sk, app->tx, sizeof(app->tx));
-    if(!len || !bc_profile_send(app->profile, app->tx, len)) {
+    if(!len || !send_all(app, app->tx, len)) {
         add_line(app, "announce send failed");
         return;
     }
@@ -256,7 +296,7 @@ static bool seen_before(App* app, const BcFrame* f) {
     return false;
 }
 
-static void dispatch(App* app, const uint8_t* raw, const BcFrame* f);
+static void dispatch(App* app, const uint8_t* raw, size_t raw_len, const BcFrame* f, int from);
 
 // PROTOCOL.md 6: the slices of one original frame, in order, then decoded as a normal frame
 static void handle_fragment(App* app, const BcFrame* f) {
@@ -268,7 +308,8 @@ static void handle_fragment(App* app, const BcFrame* f) {
         add_line(app, "?? bad reassembled frame");
         return;
     }
-    dispatch(app, app->assembly.buf, &inner); // never recurses again: inner is no fragment
+    // never recurses again: inner is no fragment. not relayed: its fragments were
+    dispatch(app, app->assembly.buf, len, &inner, -1);
 }
 
 static uint32_t id_hash(const uint8_t* id, size_t len) {
@@ -280,7 +321,7 @@ static uint32_t id_hash(const uint8_t* id, size_t len) {
 static bool send_directed(App* app, uint8_t type, const uint8_t* to, const uint8_t* p, size_t n) {
     size_t fl = bc_frame_build_directed(
         type, bc_clock_now_ms(&app->clock), app->ident.peer_id, to, p, n, app->tx, sizeof(app->tx));
-    return fl && bc_profile_send(app->profile, app->tx, fl);
+    return fl && send_all(app, app->tx, fl);
 }
 
 // sealed into a 0x11 frame to the slot's peer
@@ -382,7 +423,42 @@ static void handle_encrypted(App* app, const BcFrame* f) {
     }
 }
 
-static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
+// PROTOCOL.md 14: what iOS does on a sparse mesh (RelayController.swift, degree <= 2): every
+// valid frame not from or for us goes on with ttl - 1, here to the link it did not come from
+static void relay(App* app, const uint8_t* raw, size_t len, const BcFrame* f, int from) {
+    if(from < 0 || f->ttl <= 1 || len > sizeof(app->relay_buf)) return;
+    if(f->recipient && memcmp(f->recipient, app->ident.peer_id, BC_ID_LEN) == 0) return;
+    uint32_t h = 2166136261u; // fnv-1a of the frame without its ttl: a copy coming back matches
+    for(size_t i = 0; i < len; i++) h = (h ^ (i == 2 ? 0 : raw[i])) * 16777619u;
+    for(size_t i = 0; i < RELAYED; i++) {
+        if(app->relayed[i] == h) return;
+    }
+    app->relayed[app->relayed_next] = h;
+    app->relayed_next = (app->relayed_next + 1) % RELAYED;
+    memcpy(app->relay_buf, raw, len);
+    app->relay_buf[2] = MIN(f->ttl, 7) - 1;
+    bool ok = from == 0 ? bc_link_state(app->link) == BcLinkUp &&
+                              bc_link_send(app->link, app->relay_buf, len) :
+                          app->subscribed && bc_profile_send(app->profile, app->relay_buf, len);
+    if(!ok) return;
+    app->relay_count++;
+    FURI_LOG_I(
+        TAG, "relay %s %s ttl%u %s", bc_type_name(f->type), nick_of(app, f->sender),
+        app->relay_buf[2], from ? "to phone" : "to link");
+}
+
+// the link we opened reached the phone that is already connected to us: find another device
+static void note_direct(App* app, const BcFrame* f, int from) {
+    if(from < 0 || f->ttl != 7) return; // relayed, not the device at the other end
+    memcpy(app->direct[from], f->sender, BC_ID_LEN);
+    if(memcmp(app->direct[0], app->direct[1], BC_ID_LEN) == 0) {
+        FURI_LOG_I(TAG, "link: same device as the phone, trying another");
+        bc_link_drop(app->link, true);
+        memset(app->direct[1], 0, BC_ID_LEN);
+    }
+}
+
+static void dispatch(App* app, const uint8_t* raw, size_t raw_len, const BcFrame* frame, int from) {
     if(memcmp(frame->sender, app->ident.peer_id, BC_ID_LEN) == 0) return; // our own, relayed back
     BcFrame f = *frame;
     if(f.flags & BC_FLAG_COMPRESSED) {
@@ -410,16 +486,19 @@ static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
             // the clock is learnt only from verified frames
             bc_clock_learn(app->storage, &app->clock, f.timestamp);
             FURI_LOG_I(TAG, "ANN %s ttl%u", nick_of(app, f.sender), f.ttl);
+            note_direct(app, &f, from);
+            relay(app, raw, raw_len, frame, from);
         }
         break;
     }
     case BC_TYPE_MESSAGE: {
-        Nick* from = find_nick(app, f.sender);
-        if(!from || !bc_frame_verify(raw, frame, from->key)) {
+        Nick* author = find_nick(app, f.sender);
+        if(!author || !bc_frame_verify(raw, frame, author->key)) {
             // iOS drops these; show them marked so spoofing stays visible while debugging
             add_line(app, "%s (unverified)", nick_of(app, f.sender));
             break;
         }
+        relay(app, raw, raw_len, frame, from);
         if(seen_before(app, &f)) break; // remembered only once verified: a forgery cannot mask it
         Seen* e = &app->seen[app->seen_next];
         memcpy(e->sender, f.sender, BC_ID_LEN);
@@ -431,11 +510,16 @@ static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
         break;
     }
     case BC_TYPE_FRAGMENT:
+        relay(app, raw, raw_len, frame, from); // as they come: the next hop reassembles
         handle_fragment(app, &f);
         break;
     case BC_NOISE_HANDSHAKE:
     case BC_NOISE_ENCRYPTED:
-        if(!f.recipient || memcmp(f.recipient, app->ident.peer_id, BC_ID_LEN) != 0) break;
+        if(!f.recipient) break;
+        if(memcmp(f.recipient, app->ident.peer_id, BC_ID_LEN) != 0) {
+            relay(app, raw, raw_len, frame, from); // someone else's private chat, sealed
+            break;
+        }
         if(f.type == BC_NOISE_HANDSHAKE) {
             handle_handshake(app, &f);
         } else {
@@ -447,14 +531,14 @@ static void dispatch(App* app, const uint8_t* raw, const BcFrame* frame) {
     }
 }
 
-static void handle_frame(App* app, const uint8_t* data, size_t len) {
+static void handle_frame(App* app, const uint8_t* data, size_t len, int from) {
     log_frame(app, data, len);
     BcFrame f;
     if(!bc_frame_decode(data, len, &f)) {
         add_line(app, "?? undecodable %u B", (unsigned)len);
         return;
     }
-    dispatch(app, data, &f);
+    dispatch(app, data, len, &f, from);
 }
 
 static uint32_t ticks_ms(uint32_t ticks) {
@@ -493,7 +577,7 @@ static const char* spam_limit(App* app, const char* text, char* why, size_t len)
 
 // PROTOCOL.md 4: raw utf-8, v1, ttl 7, signed, broadcast
 static void send_message(App* app, const char* text) {
-    if(!app->subscribed || !app->clock.known) {
+    if(!connected(app) || !app->clock.known) {
         add_line(app, "not linked to a phone yet");
         return;
     }
@@ -510,7 +594,7 @@ static void send_message(App* app, const char* text) {
     size_t len = bc_frame_build(
         BC_TYPE_MESSAGE, ts, app->ident.peer_id, (const uint8_t*)text, strlen(text),
         app->ident.sign_sk, app->tx, sizeof(app->tx));
-    if(!len || !bc_profile_send(app->profile, app->tx, len)) {
+    if(!len || !send_all(app, app->tx, len)) {
         add_line(app, "send failed");
         return;
     }
@@ -529,7 +613,9 @@ static void draw(Canvas* canvas, void* model) {
                      app->bt_status == BtStatusAdvertising ? "adv" :
                                                              "off";
     char head[32];
-    snprintf(head, sizeof(head), "bitchat %s", st);
+    snprintf(
+        head, sizeof(head), "bitchat %s%s", st,
+        app->link_state == BcLinkUp ? "+1" : "");
     canvas_draw_str(canvas, 0, 9, head);
     canvas_set_font(canvas, FontSecondary);
     // own short id, and whether the utc offset is known yet (needed before sending anything)
@@ -669,7 +755,7 @@ static void on_tick(void* ctx) {
     App* app = ctx;
     // after the phone's own (verified) announce taught us the clock, or right away if it is
     // known from an earlier run; every 10 s after that, iOS forgets a peer 60 s after lastSeen
-    if(app->subscribed && app->clock.known &&
+    if(connected(app) && app->clock.known &&
        (int32_t)(furi_get_tick() - app->next_announce) >= 0) {
         send_announce(app);
         app->next_announce = furi_get_tick() + furi_ms_to_ticks(10000);
@@ -680,12 +766,22 @@ static void on_tick(void* ctx) {
         BcDm* dm = bc_dm_slot(app->dm, DM_SLOTS, app->dm_pending.peer, false);
         if(dm && !dm->ready) memset(dm, 0, sizeof(*dm)); // frees the slot
     }
+    bc_link_tick(app->link);
+    BcLinkState ls = bc_link_state(app->link);
+    if(ls != app->link_state && (ls == BcLinkUp || app->link_state == BcLinkUp)) {
+        add_line(app, ls == BcLinkUp ? "relay link up" : "relay link down");
+        if(ls == BcLinkUp) app->next_announce = furi_get_tick(); // say hello on it too
+    }
+    app->link_state = ls;
     RxItem* item = app->item;
     while(furi_message_queue_get(app->rx, item, 0) == FuriStatusOk) {
         if(item->type == BcSvcEventFrame) {
-            handle_frame(app, item->data, item->len);
+            handle_frame(app, item->data, item->len, item->link);
+        } else if(item->type == RX_LINK_DOWN) {
+            memset(app->direct[1], 0, BC_ID_LEN);
         } else if(item->type == BcSvcEventSubscribed) {
             app->subscribed = item->len;
+            if(!item->len) memset(app->direct[0], 0, BC_ID_LEN);
             app->next_announce = furi_get_tick(); // announce as soon as the clock allows
             add_line(app, item->len ? "phone subscribed" : "phone unsubscribed");
         } else if(item->type == BcSvcEventMtu) {
@@ -745,11 +841,13 @@ int32_t bitchat_main(void* p) {
     furi_check(app->profile);
     furi_hal_bt_start_advertising();
     bt_set_status_changed_callback(bt, on_bt_status, app);
+    app->link = bc_link_alloc(on_link, app);
     add_line(app, "waiting for phone");
 
     view_dispatcher_run(app->vd);
 
     bt_set_status_changed_callback(bt, NULL, NULL);
+    bc_link_free(app->link);
     bt_disconnect(bt);
     furi_delay_ms(200);
     bt_keys_storage_set_default_path(bt);

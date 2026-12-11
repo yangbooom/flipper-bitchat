@@ -56,8 +56,8 @@ typedef struct {
     volatile uint16_t mtu;
 } BcProfile;
 
-static void emit(BcProfile* p, BcSvcEventType type, const uint8_t* data, size_t len) {
-    if(p->params.callback) p->params.callback(type, data, len, p->params.context);
+static void emit(BcProfile* p, BcSvcEventType type, uint16_t conn, const uint8_t* data, size_t len) {
+    if(p->params.callback) p->params.callback(type, conn, data, len, p->params.context);
 }
 
 static BleEventAckStatus bc_svc_event(void* event, void* context) {
@@ -71,14 +71,14 @@ static BleEventAckStatus bc_svc_event(void* event, void* context) {
     if(ecode == ACI_ATT_EXCHANGE_MTU_RESP_VSEVT_CODE) {
         const aci_att_exchange_mtu_resp_event_rp0* mtu = (const void*)evt;
         p->mtu = mtu->Server_RX_MTU;
-        emit(p, BcSvcEventMtu, NULL, mtu->Server_RX_MTU);
+        emit(p, BcSvcEventMtu, mtu->Connection_Handle, NULL, mtu->Server_RX_MTU);
         return BleEventNotAck; // observe only, gap may want it too
     }
     if(ecode != ACI_GATT_ATTRIBUTE_MODIFIED_VSEVT_CODE) return BleEventNotAck;
 
     const aci_gatt_attribute_modified_event_rp0* mod = (const void*)evt;
     if(mod->Attr_Handle == p->chr.handle + 2) { // cccd
-        emit(p, BcSvcEventSubscribed, NULL, mod->Attr_Data[0] & 0x01);
+        emit(p, BcSvcEventSubscribed, mod->Connection_Handle, NULL, mod->Attr_Data[0] & 0x01);
         return BleEventAckFlowEnable;
     }
     if(mod->Attr_Handle != p->chr.handle + 1) return BleEventNotAck;
@@ -94,7 +94,7 @@ static BleEventAckStatus bc_svc_event(void* event, void* context) {
     memcpy(&p->rx[p->rx_len], mod->Attr_Data, mod->Attr_Data_Length);
     p->rx_len += mod->Attr_Data_Length;
     if(!(mod->Offset & OFFSET_MORE)) {
-        emit(p, BcSvcEventFrame, p->rx, p->rx_len);
+        emit(p, BcSvcEventFrame, mod->Connection_Handle, p->rx, p->rx_len);
         p->rx_len = 0;
     }
     return BleEventAckFlowEnable;
