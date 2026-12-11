@@ -28,7 +28,7 @@ The screen shows one chat at a time: `#mesh` (the public chat) or `@nick` (a pri
 | Up / Down | Scroll the chat |
 | Left / Right | Pick a preset message |
 | OK | Write to the chat on screen, with the preset as the default text |
-| Long OK | Pick the chat: `#mesh`, or `@nick` for each peer seen so far |
+| Long OK | Pick the chat: `#mesh`, or `@nick` for each peer in the mesh. Pick one to start a private chat with it |
 | Back | Quit |
 
 On the keyboard:
@@ -43,9 +43,10 @@ The title bar:
 
 What the chat shows:
 - In `#mesh`: `nick: text` is a public message. `nick (unverified)` is a message whose signature does not match the key in the sender's announce, or whose sender has not announced; its text is not shown. `me: text` is one you sent.
-- In `@nick`: `nick: text` and `me: text`, then `(delivered)` / `(read)` when the other side acknowledges. `-- encrypted --` shows each time the private session opens. Only peers that announced themselves can open a private chat.
-- `connecting...` in `@nick`: there was no session with that peer, so the Flipper started a handshake. The message goes out when the handshake completes, or `no answer, not sent` shows after 10 s.
-- Status lines show in every chat, for example `phone subscribed` and `relay link up` / `relay link down`.
+- In `@nick`: `nick: text`, and `me. text` for one you sent. It changes to `me: text` when the other side confirms delivery.
+- The chat list has every peer whose announce the Flipper verified, directly or relayed. A peer not in the list has not announced yet: wait for its next announce. Only these peers can open a private chat.
+- If there was no session with that peer, the Flipper starts the handshake first. The message goes out when it completes, or `no answer, not sent` shows after 10 s.
+- Errors show in every chat. Link changes show only in the title bar.
 
 Limits:
 - Only ASCII shows; other characters show as `?`.

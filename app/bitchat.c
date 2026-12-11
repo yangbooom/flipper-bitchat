@@ -81,6 +81,12 @@ typedef struct {
     uint8_t relayed_next;
     uint32_t relay_count;
     uint64_t shown; // what the last redraw showed, see on_tick
+    struct {
+        uint32_t id; // hash of the message id
+        uint8_t row; // the first row of its "me." line
+    } sent_dm[8];
+    uint8_t sent_dm_next;
+    uint8_t marks; // counts delivered marks, so the tick redraws
     uint8_t relay_buf[BC_RX_MAX];
     char rows[ROWS][ROW_LEN];
     uint8_t row_chat[ROWS];
@@ -373,7 +379,25 @@ static void send_dm_now(App* app, BcDm* dm, const char* text) {
         add_chat_line(app, chat_of(app, dm->peer), "send failed");
         return;
     }
-    add_chat_line(app, chat_of(app, dm->peer), "me: %s", text);
+    // "me." until the other side acknowledges it, then "me:"
+    uint8_t row = app->row_next;
+    add_chat_line(app, chat_of(app, dm->peer), "me. %s", text);
+    app->sent_dm[app->sent_dm_next].id = id_hash((const uint8_t*)id, strlen(id));
+    app->sent_dm[app->sent_dm_next].row = row;
+    app->sent_dm_next = (app->sent_dm_next + 1) % COUNT_OF(app->sent_dm);
+}
+
+static void mark_delivered(App* app, const uint8_t* id, size_t len) {
+    uint32_t h = id_hash(id, len);
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    for(size_t i = 0; i < COUNT_OF(app->sent_dm); i++) {
+        char* row = app->rows[app->sent_dm[i].row];
+        // the row may have been reused by newer lines since: only a "me." line is ours
+        if(app->sent_dm[i].id != h || strncmp(row, "me. ", 4) != 0) continue;
+        row[2] = ':';
+        app->marks++;
+    }
+    furi_mutex_release(app->mutex);
 }
 
 // PROTOCOL.md 12: XX either way round; a slot per peer, a working one is never taken over
@@ -403,7 +427,7 @@ static void handle_handshake(App* app, const BcFrame* f) {
         return;
     }
     if(dm->gen == gen) return; // not complete yet
-    add_chat_line(app, chat_of(app, f->sender), "-- encrypted --");
+    FURI_LOG_I(TAG, "private chat open with %s", nick_of(app, f->sender));
     if(app->dm_pending.active && memcmp(app->dm_pending.peer, f->sender, BC_ID_LEN) == 0) {
         app->dm_pending.active = false;
         send_dm_now(app, dm, app->dm_pending.text);
@@ -445,7 +469,7 @@ static void handle_encrypted(App* app, const BcFrame* f) {
         memcpy(&ack[1], id, id_len);
         if(!dm_send(app, dm, ack, 1 + id_len)) FURI_LOG_W(TAG, "ack not sent");
     } else if(pt[0] == BC_DM_DELIVERED || pt[0] == BC_DM_READ) {
-        add_chat_line(app, chat_of(app, f->sender), "(%s)", pt[0] == BC_DM_READ ? "read" : "delivered");
+        mark_delivered(app, pt + 1, n - 1);
     } else {
         FURI_LOG_D(TAG, "DM payload type %02x ignored", pt[0]);
     }
@@ -714,7 +738,7 @@ static void send_dm(App* app, const char* text) {
     memcpy(app->dm_pending.peer, to, BC_ID_LEN);
     app->dm_pending.tick = furi_get_tick();
     strlcpy(app->dm_pending.text, text, sizeof(app->dm_pending.text));
-    add_chat_line(app, chat_of(app, to), "connecting...");
+    FURI_LOG_I(TAG, "private chat: connecting to %s", nick_of(app, to));
 }
 
 // the keyboard has no space key ('_' long-pressed gives one): in chat '_' is a space
@@ -825,7 +849,7 @@ static void on_tick(void* ctx) {
     bc_link_tick(app->link);
     BcLinkState ls = bc_link_state(app->link);
     if(ls != app->link_state && (ls == BcLinkUp || app->link_state == BcLinkUp)) {
-        add_line(app, ls == BcLinkUp ? "relay link up" : "relay link down");
+        FURI_LOG_I(TAG, "relay link %s", ls == BcLinkUp ? "up" : "down"); // the title shows +1
         if(ls == BcLinkUp) app->next_announce = furi_get_tick(); // say hello on it too
     }
     app->link_state = ls;
@@ -839,7 +863,7 @@ static void on_tick(void* ctx) {
             app->subscribed = item->len;
             if(!item->len) memset(app->direct[0], 0, BC_ID_LEN);
             app->next_announce = furi_get_tick(); // announce as soon as the clock allows
-            add_line(app, item->len ? "phone subscribed" : "phone unsubscribed");
+            FURI_LOG_I(TAG, "phone %s", item->len ? "subscribed" : "unsubscribed"); // title: linked
         } else if(item->type == BcSvcEventMtu) {
             app->mtu = item->len;
         }
@@ -851,7 +875,7 @@ static void on_tick(void* ctx) {
                     (uint64_t)app->subscribed << 40 |
                     (uint64_t)(app->link_state == BcLinkUp) << 41 |
                     (uint64_t)app->clock.known << 42 | (uint64_t)app->room << 43 |
-                    (uint64_t)(app->unread != 0) << 51;
+                    (uint64_t)(app->unread != 0) << 51 | (uint64_t)app->marks << 52;
     if(look != app->shown) {
         app->shown = look;
         redraw(app);
@@ -908,7 +932,6 @@ int32_t bitchat_main(void* p) {
     furi_check(app->profile);
     furi_hal_bt_start_advertising();
     app->link = bc_link_alloc(on_link, app);
-    add_line(app, "waiting for phone");
 
     view_dispatcher_run(app->vd);
 
