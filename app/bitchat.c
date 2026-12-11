@@ -1,7 +1,8 @@
 // bitchat peripheral: the phone connects, both sides announce, public messages go both ways.
 // every received frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging.
-// keys: up/down scroll, left/right pick a preset, ok opens the keyboard with it (send as is or
-// type over it), long ok picks a peer for a private message, back quits
+// one chat on screen at a time: #mesh (public) or @nick (private). keys: up/down scroll,
+// left/right pick a preset, ok opens the keyboard with it for the chat on screen (send as is or
+// type over it), long ok picks the chat, back quits
 #include <furi.h>
 #include <gui/gui.h>
 #include <gui/view_dispatcher.h>
@@ -36,6 +37,9 @@
 #define REFILL_MS  10000
 #define REPEAT_MS  (10 * 60 * 1000)
 enum { ViewChat, ViewKeyboard, ViewPeers };
+// chats: CHAT_MESH, or 1 + an index into nicks (that peer's private chat)
+#define CHAT_MESH 0
+#define CHAT_ALL  0xFF // status lines, shown in every chat
 #define DM_SLOTS   4
 #define DM_WAIT_MS 10000 // iOS gives an initiator 10 s too
 #define NICKS      16
@@ -68,7 +72,6 @@ typedef struct {
     FuriMutex* mutex;
     FuriMessageQueue* rx;
     uint32_t rx_dropped;
-    BtStatus bt_status;
     uint16_t mtu;
     bool subscribed;
     BcLink* link;
@@ -80,6 +83,9 @@ typedef struct {
     uint64_t shown; // what the last redraw showed, see on_tick
     uint8_t relay_buf[BC_RX_MAX];
     char rows[ROWS][ROW_LEN];
+    uint8_t row_chat[ROWS];
+    uint8_t room; // the chat on screen
+    uint32_t unread; // bit c: chat c got a line while another was on screen
     uint8_t row_next, row_count, scroll;
     uint8_t preset;
     uint64_t last_tx_ts;
@@ -161,18 +167,28 @@ static bool connected(App* app) {
     return app->subscribed || bc_link_state(app->link) == BcLinkUp;
 }
 
-static void on_bt_status(BtStatus status, void* ctx) {
-    App* app = ctx;
-    app->bt_status = status;
-}
-
 static const char* const presets[] = {
     "hi from flipper", "ok", "yes", "no", "on my way", "lol", "brb", "testing 1 2 3",
 };
 #define PRESETS (sizeof(presets) / sizeof(presets[0]))
 
 // the flipper fonts have no hangul or emoji: each non-ascii character shows as one '?'
-static void add_line(App* app, const char* fmt, ...) {
+static bool row_shown(App* app, uint8_t chat) {
+    return chat == CHAT_ALL || chat == app->room;
+}
+
+// rows of the chat on screen, the most scroll can go back
+static uint8_t shown_rows(App* app) {
+    uint8_t n = 0;
+    for(uint8_t back = 1; back <= app->row_count; back++) {
+        n += row_shown(app, app->row_chat[(app->row_next + ROWS - back) % ROWS]);
+    }
+    return n;
+}
+
+#define add_line(app, ...) add_chat_line(app, CHAT_ALL, __VA_ARGS__)
+
+static void add_chat_line(App* app, uint8_t chat, const char* fmt, ...) {
     char text[600];
     va_list args;
     va_start(args, fmt);
@@ -187,14 +203,17 @@ static void add_line(App* app, const char* fmt, ...) {
         if((*c & 0xC0) == 0x80) continue; // utf-8 continuation byte
         if(col == ROW_LEN - 1) {
             row = app->rows[app->row_next];
+            app->row_chat[app->row_next] = chat;
             app->row_next = (app->row_next + 1) % ROWS;
             if(app->row_count < ROWS) app->row_count++;
-            if(app->scroll && app->scroll < app->row_count - VISIBLE) app->scroll++; // stay put
+            if(row_shown(app, chat) && app->scroll && app->scroll + VISIBLE < shown_rows(app))
+                app->scroll++; // stay put
             col = 0;
             memset(row, 0, ROW_LEN);
         }
         row[col++] = *c >= 0x80 ? '?' : *c < 0x20 ? ' ' : (char)*c;
     }
+    if(!row_shown(app, chat)) app->unread |= 1u << chat;
     furi_mutex_release(app->mutex);
 }
 
@@ -208,6 +227,12 @@ static Nick* find_nick(App* app, const uint8_t* id) {
 }
 
 // "~" + short id: a sender we have no verified announce for
+// the private chat with id, CHAT_ALL for a peer that never announced
+static uint8_t chat_of(App* app, const uint8_t* id) {
+    Nick* n = find_nick(app, id);
+    return n ? 1 + (n - app->nicks) : CHAT_ALL;
+}
+
 static const char* nick_of(App* app, const uint8_t* id) {
     Nick* n = find_nick(app, id);
     if(n) return n->nick;
@@ -345,10 +370,10 @@ static void send_dm_now(App* app, BcDm* dm, const char* text) {
     uint8_t pt[1 + 2 + 36 + 2 + DRAFT_LEN];
     size_t n = bc_dm_message(id, text, pt, sizeof(pt));
     if(!n || !dm_send(app, dm, pt, n)) {
-        add_line(app, "DM send failed");
+        add_chat_line(app, chat_of(app, dm->peer), "send failed");
         return;
     }
-    add_line(app, "[DM] me > %s: %s", nick_of(app, dm->peer), text);
+    add_chat_line(app, chat_of(app, dm->peer), "me: %s", text);
 }
 
 // PROTOCOL.md 12: XX either way round; a slot per peer, a working one is never taken over
@@ -370,15 +395,15 @@ static void handle_handshake(App* app, const BcFrame* f) {
         reply, sizeof(reply));
     memset(e_sk, 0, sizeof(e_sk)); // copied into the handshake state
     if(n < 0) {
-        add_line(app, "DM handshake with %s failed", nick_of(app, f->sender));
+        add_chat_line(app, chat_of(app, f->sender), "handshake failed");
         return;
     }
     if(n > 0 && !send_directed(app, BC_NOISE_HANDSHAKE, f->sender, reply, n)) {
-        add_line(app, "DM send failed");
+        add_chat_line(app, chat_of(app, f->sender), "send failed");
         return;
     }
     if(dm->gen == gen) return; // not complete yet
-    add_line(app, "DM open with %s", nick_of(app, f->sender));
+    add_chat_line(app, chat_of(app, f->sender), "-- encrypted --");
     if(app->dm_pending.active && memcmp(app->dm_pending.peer, f->sender, BC_ID_LEN) == 0) {
         app->dm_pending.active = false;
         send_dm_now(app, dm, app->dm_pending.text);
@@ -401,7 +426,7 @@ static void handle_encrypted(App* app, const BcFrame* f) {
         const uint8_t *id, *text;
         size_t id_len, text_len;
         if(!bc_dm_parse(pt + 1, n - 1, &id, &id_len, &text, &text_len)) {
-            add_line(app, "DM bad message");
+            add_chat_line(app, chat_of(app, f->sender), "?? bad message");
             return;
         }
         uint32_t h = id_hash(id, id_len);
@@ -410,7 +435,9 @@ static void handle_encrypted(App* app, const BcFrame* f) {
         if(!seen) {
             app->dm_seen[app->dm_seen_next] = h;
             app->dm_seen_next = (app->dm_seen_next + 1) % COUNT_OF(app->dm_seen);
-            add_line(app, "[DM] %s: %.*s", nick_of(app, f->sender), (int)text_len, text);
+            add_chat_line(
+                app, chat_of(app, f->sender), "%s: %.*s", nick_of(app, f->sender), (int)text_len,
+                text);
         }
         // ack every copy: iOS resends until one arrives
         uint8_t ack[1 + 255];
@@ -418,7 +445,7 @@ static void handle_encrypted(App* app, const BcFrame* f) {
         memcpy(&ack[1], id, id_len);
         if(!dm_send(app, dm, ack, 1 + id_len)) FURI_LOG_W(TAG, "ack not sent");
     } else if(pt[0] == BC_DM_DELIVERED || pt[0] == BC_DM_READ) {
-        add_line(app, "[DM] %s", pt[0] == BC_DM_READ ? "read" : "delivered");
+        add_chat_line(app, chat_of(app, f->sender), "(%s)", pt[0] == BC_DM_READ ? "read" : "delivered");
     } else {
         FURI_LOG_D(TAG, "DM payload type %02x ignored", pt[0]);
     }
@@ -501,7 +528,7 @@ static void dispatch(App* app, const uint8_t* raw, size_t raw_len, const BcFrame
         Nick* author = find_nick(app, f.sender);
         if(!author || !bc_frame_verify(raw, frame, author->key)) {
             // iOS drops these; show them marked so spoofing stays visible while debugging
-            add_line(app, "%s (unverified)", nick_of(app, f.sender));
+            add_chat_line(app, CHAT_MESH, "%s (unverified)", nick_of(app, f.sender));
             break;
         }
         relay(app, raw, raw_len, frame, from);
@@ -512,7 +539,9 @@ static void dispatch(App* app, const uint8_t* raw, size_t raw_len, const BcFrame
         e->type = f.type;
         app->seen_next = (app->seen_next + 1) % SEEN;
         bc_clock_learn(app->storage, &app->clock, f.timestamp);
-        add_line(app, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 560u), f.payload);
+        add_chat_line(
+            app, CHAT_MESH, "%s: %.*s", nick_of(app, f.sender), (int)MIN(f.payload_len, 560u),
+            f.payload);
         break;
     }
     case BC_TYPE_FRAGMENT:
@@ -608,34 +637,43 @@ static void send_message(App* app, const char* text) {
     app->sent[app->sent_next].hash = text_hash(text);
     app->sent[app->sent_next].tick = furi_get_tick();
     app->sent_next = (app->sent_next + 1) % SENT_KEEP;
-    add_line(app, "me: %s", text);
+    add_chat_line(app, CHAT_MESH, "me: %s", text);
 }
 
 static void draw(Canvas* canvas, void* model) {
     App* app = *(App**)model;
     canvas_clear(canvas);
     canvas_set_font(canvas, FontPrimary);
-    const char* st = app->bt_status == BtStatusConnected   ? (app->subscribed ? "linked" : "conn") :
-                     app->bt_status == BtStatusAdvertising ? "adv" :
-                                                             "off";
+    // the chat on screen, * when another one has new lines
     char head[32];
     snprintf(
-        head, sizeof(head), "bitchat %s%s", st,
-        app->link_state == BcLinkUp ? "+1" : "");
+        head, sizeof(head), "%s%s%s", app->room == CHAT_MESH ? "#" : "@",
+        app->room == CHAT_MESH ? "mesh" : app->nicks[app->room - 1].nick,
+        app->unread & ~(1u << app->room) ? " *" : "");
     canvas_draw_str(canvas, 0, 9, head);
     canvas_set_font(canvas, FontSecondary);
-    // own short id, and whether the utc offset is known yet (needed before sending anything)
+    // links, and whether the utc offset is known yet (needed before sending anything). not the
+    // bt service's status: with our second link it says advertising while the phone is connected
     snprintf(
-        head, sizeof(head), "%02x%02x %s", app->ident.peer_id[0], app->ident.peer_id[1],
-        app->clock.known ? "clk" : "clk?");
+        head, sizeof(head), "%s%s%s", app->subscribed ? "linked" : "adv",
+        app->link_state == BcLinkUp ? "+1" : "",
+        app->clock.known ? "" : " clk?");
     canvas_draw_str_aligned(canvas, 128, 0, AlignRight, AlignTop, head);
 
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    uint8_t shown = MIN(app->row_count, VISIBLE);
-    for(uint8_t i = 0; i < shown; i++) {
-        // newest row at the bottom, scroll moves the window back in time
-        uint8_t back = app->scroll + shown - i; // 1 = newest
-        canvas_draw_str(canvas, 0, 20 + i * 10, app->rows[(app->row_next + ROWS - back) % ROWS]);
+    // newest at the bottom, scroll moves the window back in time over this chat's rows
+    uint8_t picked[VISIBLE], n = 0, skip = app->scroll;
+    for(uint8_t back = 1; back <= app->row_count && n < VISIBLE; back++) {
+        uint8_t idx = (app->row_next + ROWS - back) % ROWS;
+        if(!row_shown(app, app->row_chat[idx])) continue;
+        if(skip) {
+            skip--;
+            continue;
+        }
+        picked[n++] = idx;
+    }
+    for(uint8_t i = 0; i < n; i++) {
+        canvas_draw_str(canvas, 0, 20 + i * 10, app->rows[picked[n - 1 - i]]);
     }
     if(app->scroll) canvas_draw_str_aligned(canvas, 128, 12, AlignRight, AlignTop, "^");
     furi_mutex_release(app->mutex);
@@ -660,7 +698,7 @@ static void send_dm(App* app, const char* text) {
         return;
     }
     if(app->dm_pending.active) {
-        add_line(app, "DM: still connecting to %s", nick_of(app, app->dm_pending.peer));
+        add_chat_line(app, chat_of(app, to), "wait: still connecting to %s", nick_of(app, app->dm_pending.peer));
         return;
     }
     dm = bc_dm_slot(app->dm, DM_SLOTS, to, true);
@@ -669,14 +707,14 @@ static void send_dm(App* app, const char* text) {
     size_t n = dm ? bc_dm_initiate(dm, app->ident.noise_sk, e_sk, to, msg1, sizeof(msg1)) : 0;
     memset(e_sk, 0, sizeof(e_sk));
     if(!n || !send_directed(app, BC_NOISE_HANDSHAKE, to, msg1, n)) {
-        add_line(app, dm ? "DM send failed" : "DM: too many chats");
+        add_chat_line(app, chat_of(app, to), dm ? "send failed" : "too many private chats");
         return;
     }
     app->dm_pending.active = true;
     memcpy(app->dm_pending.peer, to, BC_ID_LEN);
     app->dm_pending.tick = furi_get_tick();
     strlcpy(app->dm_pending.text, text, sizeof(app->dm_pending.text));
-    add_line(app, "DM: connecting to %s", nick_of(app, to));
+    add_chat_line(app, chat_of(app, to), "connecting...");
 }
 
 // the keyboard has no space key ('_' long-pressed gives one): in chat '_' is a space
@@ -701,14 +739,31 @@ static void open_keyboard(App* app, const char* header) {
     view_dispatcher_switch_to_view(app->vd, ViewKeyboard);
 }
 
-static void on_peer(void* ctx, uint32_t index) {
+static void on_chat_pick(void* ctx, uint32_t index) {
     App* app = ctx;
-    Nick* n = &app->nicks[index];
-    memcpy(app->draft_peer, n->id, BC_ID_LEN);
-    app->draft_dm = true;
-    char header[40];
-    snprintf(header, sizeof(header), "DM %s (_ = space)", n->nick);
-    open_keyboard(app, header);
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    app->room = index;
+    app->scroll = 0;
+    app->unread &= ~(1u << index);
+    furi_mutex_release(app->mutex);
+    view_dispatcher_switch_to_view(app->vd, ViewChat);
+}
+
+static void pick_chat(App* app) {
+    submenu_reset(app->peers);
+    submenu_set_header(app->peers, "chat");
+    char label[24];
+    snprintf(label, sizeof(label), "%s#mesh", app->unread & 1 ? "* " : "");
+    submenu_add_item(app->peers, label, CHAT_MESH, on_chat_pick, app);
+    for(size_t i = 0; i < NICKS; i++) {
+        if(!app->nicks[i].nick[0]) continue;
+        snprintf(
+            label, sizeof(label), "%s@%s", app->unread >> (i + 1) & 1 ? "* " : "",
+            app->nicks[i].nick);
+        submenu_add_item(app->peers, label, i + 1, on_chat_pick, app);
+    }
+    submenu_set_selected_item(app->peers, app->room);
+    view_dispatcher_switch_to_view(app->vd, ViewPeers);
 }
 
 static bool on_chat_input(InputEvent* ev, void* ctx) {
@@ -716,29 +771,25 @@ static bool on_chat_input(InputEvent* ev, void* ctx) {
     bool long_ok = ev->type == InputTypeLong && ev->key == InputKeyOk;
     if(ev->type != InputTypeShort && ev->type != InputTypeRepeat && !long_ok) return false;
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    if(ev->key == InputKeyUp && app->scroll + VISIBLE < app->row_count) app->scroll++;
+    if(ev->key == InputKeyUp && app->scroll + VISIBLE < shown_rows(app)) app->scroll++;
     if(ev->key == InputKeyDown && app->scroll) app->scroll--;
     furi_mutex_release(app->mutex);
     if(ev->key == InputKeyLeft) app->preset = (app->preset + PRESETS - 1) % PRESETS;
     if(ev->key == InputKeyRight) app->preset = (app->preset + 1) % PRESETS;
     if((ev->type == InputTypeShort && ev->key == InputKeyOk) || long_ok) {
         if(long_ok) {
-            submenu_reset(app->peers);
-            submenu_set_header(app->peers, "private message to");
-            size_t count = 0;
-            for(size_t i = 0; i < NICKS; i++) {
-                if(!app->nicks[i].nick[0]) continue;
-                submenu_add_item(app->peers, app->nicks[i].nick, i, on_peer, app);
-                count++;
-            }
-            if(count) {
-                view_dispatcher_switch_to_view(app->vd, ViewPeers);
-            } else {
-                add_line(app, "no peers seen yet");
-            }
-        } else {
+            pick_chat(app);
+        } else if(app->room == CHAT_MESH) {
             app->draft_dm = false;
-            open_keyboard(app, "public (_ = space)");
+            open_keyboard(app, "#mesh (_ = space)");
+        } else {
+            // the recipient is fixed now, whatever happens while typing
+            const Nick* n = &app->nicks[app->room - 1];
+            memcpy(app->draft_peer, n->id, BC_ID_LEN);
+            app->draft_dm = true;
+            char header[40];
+            snprintf(header, sizeof(header), "@%s (_ = space)", n->nick);
+            open_keyboard(app, header);
         }
     }
     if(ev->key == InputKeyBack) return false; // leaves through the navigation callback
@@ -767,7 +818,7 @@ static void on_tick(void* ctx) {
     }
     if(app->dm_pending.active && furi_get_tick() - app->dm_pending.tick > furi_ms_to_ticks(DM_WAIT_MS)) {
         app->dm_pending.active = false;
-        add_line(app, "DM: %s did not answer", nick_of(app, app->dm_pending.peer));
+        add_chat_line(app, chat_of(app, app->dm_pending.peer), "no answer, not sent");
         BcDm* dm = bc_dm_slot(app->dm, DM_SLOTS, app->dm_pending.peer, false);
         if(dm && !dm->ready) memset(dm, 0, sizeof(*dm)); // frees the slot
     }
@@ -797,9 +848,10 @@ static void on_tick(void* ctx) {
     // view_port_update wait past its 2 ms ("ViewPort lockup"). after a slow tick (signature
     // checks) the queued ticks run back to back and would land right in the last draw
     uint64_t look = app->row_next | app->row_count << 8 | app->scroll << 16 | app->preset << 24 |
-                    (uint64_t)app->bt_status << 32 | (uint64_t)app->subscribed << 40 |
+                    (uint64_t)app->subscribed << 40 |
                     (uint64_t)(app->link_state == BcLinkUp) << 41 |
-                    (uint64_t)app->clock.known << 42;
+                    (uint64_t)app->clock.known << 42 | (uint64_t)app->room << 43 |
+                    (uint64_t)(app->unread != 0) << 51;
     if(look != app->shown) {
         app->shown = look;
         redraw(app);
@@ -855,13 +907,11 @@ int32_t bitchat_main(void* p) {
     app->profile = bt_profile_start(bt, bc_profile, &params);
     furi_check(app->profile);
     furi_hal_bt_start_advertising();
-    bt_set_status_changed_callback(bt, on_bt_status, app);
     app->link = bc_link_alloc(on_link, app);
     add_line(app, "waiting for phone");
 
     view_dispatcher_run(app->vd);
 
-    bt_set_status_changed_callback(bt, NULL, NULL);
     bc_link_free(app->link);
     bt_disconnect(bt);
     furi_delay_ms(200);

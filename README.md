@@ -21,26 +21,31 @@ Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Controls
 
+The screen shows one chat at a time: `#mesh` (the public chat) or `@nick` (a private chat with that peer).
+
 | Key | Chat screen |
 |---|---|
-| Up / Down | Scroll the history |
+| Up / Down | Scroll the chat |
 | Left / Right | Pick a preset message |
-| OK | Write a public message, with the preset as the default text |
-| Long OK | Pick a peer, then write a private message to it |
+| OK | Write to the chat on screen, with the preset as the default text |
+| Long OK | Pick the chat: `#mesh`, or `@nick` for each peer seen so far |
 | Back | Quit |
 
 On the keyboard:
 - To send the preset as it is, push OK: the cursor starts on Enter.
 - To type your own text, type over the preset. The keyboard has no space key: type `_` and it is sent as a space.
+- The keyboard title shows where the message goes. The recipient is fixed when the keyboard opens.
 - Back returns to the chat without sending.
 
-The title bar shows `linked` when a phone uses the Flipper's GATT server. It shows `+1` when the Flipper has also connected to a second bitchat device. With two links, the Flipper relays between them. The second link needs ST's full BLE stack.
+The title bar:
+- Left: the chat on screen. ` *` follows it when another chat has new lines. In the chat list, those chats start with `* `.
+- Right: `linked` when a phone uses the Flipper's GATT server, else `adv`. `+1` when the Flipper has also connected to a second bitchat device. With two links, the Flipper relays between them. The second link needs ST's full BLE stack. `clk?` until the clock is known: nothing can be sent before that.
 
 What the chat shows:
-- `nick: text`: a public message. `nick (unverified)`: a message whose signature does not match the key in the sender's announce, or whose sender has not announced; its text is not shown.
-- `[DM] nick: text`: a private message to you. Only peers that announced themselves can open a private chat. `[DM] me > nick: text`: one you sent. `[DM] delivered` / `[DM] read`: acks from the other side.
-- `relay link up` / `relay link down`: the second link.
-- `DM: connecting to nick`: there was no session with that peer, so the Flipper started a handshake. The message goes out when the handshake completes, or `nick did not answer` shows after 10 s.
+- In `#mesh`: `nick: text` is a public message. `nick (unverified)` is a message whose signature does not match the key in the sender's announce, or whose sender has not announced; its text is not shown. `me: text` is one you sent.
+- In `@nick`: `nick: text` and `me: text`, then `(delivered)` / `(read)` when the other side acknowledges. `-- encrypted --` shows each time the private session opens. Only peers that announced themselves can open a private chat.
+- `connecting...` in `@nick`: there was no session with that peer, so the Flipper started a handshake. The message goes out when the handshake completes, or `no answer, not sent` shows after 10 s.
+- Status lines show in every chat, for example `phone subscribed` and `relay link up` / `relay link down`.
 
 Limits:
 - Only ASCII shows; other characters show as `?`.
