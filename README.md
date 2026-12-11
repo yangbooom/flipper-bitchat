@@ -2,8 +2,7 @@
 
 [bitchat](https://github.com/permissionlesstech/bitchat) BLE mesh peer for Flipper Zero.
 
-Needs the patched Momentum firmware with ST's full BLE stack from
-[flipper-ble-scanner](https://github.com/yangbooom/flipper-ble-scanner): the stock light stack cannot scan or connect.
+Needs custom firmware: see [Prerequisites](#prerequisites).
 
 ## Status
 
@@ -18,6 +17,45 @@ Needs the patched Momentum firmware with ST's full BLE stack from
 | 7. Relay: a second link to another device, frames forwarded between the two | done |
 
 Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Prerequisites
+
+**Flipper Zero**
+- With an SD card. The app keeps its identity and clock offset there, in `/ext/apps_data/bitchat/`.
+- **Patched Momentum firmware with ST's full BLE stack**, from
+  [flipper-ble-scanner](https://github.com/yangbooom/flipper-ble-scanner). The stock radio stack is "light": it
+  cannot scan or connect out. Stock firmware, official Momentum and Unleashed do not load the app.
+- An official firmware update puts the stock firmware and light stack back. Flash the patched build again after one.
+
+**Computer** (to build and install)
+- macOS or Linux, with `git`, `python3` and `dfu-util`, and about 2 GB of disk for the Momentum checkout.
+- Close qFlipper while you build and install: it takes the Flipper's serial port.
+
+**First-time setup**
+1. Clone this repo and flipper-ble-scanner next to each other:
+   ```sh
+   git clone https://github.com/yangbooom/flipper-ble-scanner
+   git clone https://github.com/yangbooom/flipper-bitchat
+   ```
+2. Build the firmware and flash it, with the radio stack, once:
+   ```sh
+   cd flipper-ble-scanner
+   ./build.sh            # fetches Momentum dev d3f89dfe, applies the patch, builds
+   ./build.sh flash-fw   # installs the full radio stack and the firmware through the updater
+   ```
+   Read that repo's [Heads up](https://github.com/yangbooom/flipper-ble-scanner#heads-up) first. Flashing is
+   recoverable (qFlipper repair, or install official Momentum again), but you do it at your own risk.
+3. Build and start the app: `cd ../flipper-bitchat && ./build.sh launch`. It installs to Apps > Bluetooth.
+
+**Other bitchat devices**
+- The bitchat app from the App Store, on an iPhone or a Mac. Tested with iOS and macOS. Android is not tested.
+  A debug build of bitchat (built in Xcode in debug mode) uses the testnet service UUID and does not find the Flipper.
+- Keep bitchat in the foreground on the iPhone. In the background, iOS moves service UUIDs into its overflow
+  area, where a non-Apple scanner cannot see them.
+- The Flipper has no clock of its own. It takes UTC from the first verified announce it receives. Until then
+  the title bar shows `clk?` and it cannot send.
+- For relaying, two bitchat devices must be in range: one connects to the Flipper, and the Flipper connects to
+  the other.
 
 ## Controls
 
@@ -55,7 +93,7 @@ Limits:
 
 ## Build
 
-Expects `../flipper-ble-scanner` next to this repo, already built (`./build.sh` there).
+Expects `../flipper-ble-scanner` next to this repo, already built (see [Prerequisites](#prerequisites)).
 
 ```sh
 ./build.sh          # build app/bitchat.fap
@@ -66,9 +104,6 @@ cc -I app -I tools app/noise.c app/lib/monocypher/monocypher.c tools/noise_test.
 cc -I app -I tools app/dm.c app/noise.c app/proto.c app/lib/monocypher/*.c app/lib/uzlib/*.c tools/dm_test.c -o /tmp/dm_test && /tmp/dm_test   # private chat vs PROTOCOL.md 12.8
 python3 tools/noise_ref.py ../bitchat/bitchatTests/Noise/NoiseTestVectors.json   # independent python reference
 ```
-
-Open bitchat on the iPhone and keep it in the foreground: in the background iOS moves service UUIDs
-into its overflow area, where a non-Apple scanner cannot see them.
 
 ## License
 
