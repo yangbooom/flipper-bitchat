@@ -84,6 +84,7 @@ typedef struct {
     struct {
         uint32_t id; // hash of the message id
         uint8_t row; // the first row of its "me." line
+        uint8_t chat; // the recipient's chat, 0 once marked
     } sent_dm[8];
     uint8_t sent_dm_next;
     uint8_t marks; // counts delivered marks, so the tick redraws
@@ -384,17 +385,22 @@ static void send_dm_now(App* app, BcDm* dm, const char* text) {
     add_chat_line(app, chat_of(app, dm->peer), "me. %s", text);
     app->sent_dm[app->sent_dm_next].id = id_hash((const uint8_t*)id, strlen(id));
     app->sent_dm[app->sent_dm_next].row = row;
+    app->sent_dm[app->sent_dm_next].chat = chat_of(app, dm->peer);
     app->sent_dm_next = (app->sent_dm_next + 1) % COUNT_OF(app->sent_dm);
 }
 
-static void mark_delivered(App* app, const uint8_t* id, size_t len) {
+// only the recipient's ack marks a message, once. the row may have been reused by newer lines
+// since: it must still be a "me." line of the same chat
+static void mark_delivered(App* app, const uint8_t* from, const uint8_t* id, size_t len) {
     uint32_t h = id_hash(id, len);
+    uint8_t chat = chat_of(app, from);
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     for(size_t i = 0; i < COUNT_OF(app->sent_dm); i++) {
-        char* row = app->rows[app->sent_dm[i].row];
-        // the row may have been reused by newer lines since: only a "me." line is ours
-        if(app->sent_dm[i].id != h || strncmp(row, "me. ", 4) != 0) continue;
-        row[2] = ':';
+        if(app->sent_dm[i].id != h || app->sent_dm[i].chat != chat || chat == CHAT_ALL) continue;
+        app->sent_dm[i].chat = 0;
+        uint8_t r = app->sent_dm[i].row;
+        if(app->row_chat[r] != chat || strncmp(app->rows[r], "me. ", 4) != 0) continue;
+        app->rows[r][2] = ':';
         app->marks++;
     }
     furi_mutex_release(app->mutex);
@@ -469,7 +475,7 @@ static void handle_encrypted(App* app, const BcFrame* f) {
         memcpy(&ack[1], id, id_len);
         if(!dm_send(app, dm, ack, 1 + id_len)) FURI_LOG_W(TAG, "ack not sent");
     } else if(pt[0] == BC_DM_DELIVERED || pt[0] == BC_DM_READ) {
-        mark_delivered(app, pt + 1, n - 1);
+        mark_delivered(app, f->sender, pt + 1, n - 1);
     } else {
         FURI_LOG_D(TAG, "DM payload type %02x ignored", pt[0]);
     }
