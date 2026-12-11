@@ -6,8 +6,14 @@ App(
     requires=["gui", "storage", "bt"],
     stack_size=6 * 1024,
     fap_category="Bluetooth",
-    fap_version="0.1",
+    fap_icon="icon.png",
+    fap_version="0.7",
+    fap_author="yangbooom",
+    fap_weburl="https://github.com/yangbooom/flipper-bitchat",
+    fap_description="Chat with people nearby who run bitchat, over Bluetooth LE: the public mesh chat, encrypted private messages, and relaying between two devices. Needs the patched Momentum firmware with ST's full BLE stack.",
     fap_libs=["mbedtls"],
-    sources=["*.c", "lib/monocypher/*.c", "lib/uzlib/*.c"],
-    fap_description="bitchat BLE mesh peer. Needs the patched Momentum firmware with the full BLE stack (see flipper-ble-scanner).",
+    fap_private_libs=[
+        Lib(name="monocypher", sources=["monocypher.c", "monocypher-ed25519.c"]),
+        Lib(name="uzlib", sources=["tinflate.c", "adler32.c", "crc32.c"]),
+    ],
 )

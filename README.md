@@ -1,43 +1,40 @@
-# flipper-bitchat
+# bitchat for Flipper Zero
 
-[bitchat](https://github.com/permissionlesstech/bitchat) BLE mesh peer for Flipper Zero.
+Chat over Bluetooth LE with people nearby who run [bitchat](https://github.com/permissionlesstech/bitchat), with no
+internet and no phone network. The Flipper joins the bitchat mesh as a peer:
 
-Needs custom firmware: see [Prerequisites](#prerequisites).
+- reads and sends messages in the public chat (`#mesh`)
+- has end-to-end encrypted private chats with each peer (Noise XX, the same as the bitchat apps)
+- relays between two bitchat devices that cannot reach each other
 
-## Status
+## What you need
 
-| Milestone | State |
-|---|---|
-| 1. Radar: find phones advertising the bitchat service | done |
-| 2. Peripheral: advertise + GATT server, receive and decode frames from the phone | done |
-| 3. Identity (X25519 + Ed25519 on SD) and UTC clock | done |
-| 4. Announce: show up as a peer on the phone | done |
-| 5. Send and receive public messages (fragments, inflate) | done |
-| 6. Private chats (Noise XX, either side starts) | done |
-| 7. Relay: a second link to another device, frames forwarded between the two | done |
+- **A Flipper Zero with an SD card.** The app keeps its identity and the clock offset in `/ext/apps_data/bitchat/`.
+- **Custom firmware on the Flipper:** the patched Momentum build with ST's full BLE stack, from
+  [flipper-ble-scanner](https://github.com/yangbooom/flipper-ble-scanner). The Flipper's stock radio stack is
+  "light": it cannot scan or connect to other devices. The app does not load on stock firmware, official
+  Momentum or Unleashed. Installing an official firmware update later removes the patch: flash it again after.
+- **At least one other bitchat device nearby,** with the bitchat app open:
+  - an iPhone with [bitchat](https://apps.apple.com/app/bitchat-mesh/id6748219622) in the foreground, or
+  - a Mac with bitchat open.
 
-Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+  The iPhone is not required: a Mac alone is enough. But without another device the Flipper has no one to chat
+  with, and on its first start it cannot send: it learns the time from another device.
+  Android is not tested. A debug build of bitchat (built in Xcode) uses a different service ID and does not find
+  the Flipper.
+- **A computer to install it:** macOS or Linux, with `git`, `python3` and `dfu-util`, a USB cable, and about
+  2 GB of disk. The app is not in the Flipper app catalog, because it needs custom firmware.
 
-## Prerequisites
+## Install
 
-**Flipper Zero**
-- With an SD card. The app keeps its identity and clock offset there, in `/ext/apps_data/bitchat/`.
-- **Patched Momentum firmware with ST's full BLE stack**, from
-  [flipper-ble-scanner](https://github.com/yangbooom/flipper-ble-scanner). The stock radio stack is "light": it
-  cannot scan or connect out. Stock firmware, official Momentum and Unleashed do not load the app.
-- An official firmware update puts the stock firmware and light stack back. Flash the patched build again after one.
+Close qFlipper first: it takes the Flipper's serial port.
 
-**Computer** (to build and install)
-- macOS or Linux, with `git`, `python3` and `dfu-util`, and about 2 GB of disk for the Momentum checkout.
-- Close qFlipper while you build and install: it takes the Flipper's serial port.
-
-**First-time setup**
 1. Clone this repo and flipper-ble-scanner next to each other:
    ```sh
    git clone https://github.com/yangbooom/flipper-ble-scanner
    git clone https://github.com/yangbooom/flipper-bitchat
    ```
-2. Build the firmware and flash it, with the radio stack, once:
+2. Build the firmware and flash it once, with the radio stack:
    ```sh
    cd flipper-ble-scanner
    ./build.sh            # fetches Momentum dev d3f89dfe, applies the patch, builds
@@ -45,19 +42,22 @@ Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md).
    ```
    Read that repo's [Heads up](https://github.com/yangbooom/flipper-ble-scanner#heads-up) first. Flashing is
    recoverable (qFlipper repair, or install official Momentum again), but you do it at your own risk.
-3. Build and start the app: `cd ../flipper-bitchat && ./build.sh launch`. It installs to Apps > Bluetooth.
+3. Build and install the app. It starts on the Flipper and stays in Apps > Bluetooth > bitchat:
+   ```sh
+   cd ../flipper-bitchat
+   ./build.sh launch
+   ```
 
-**Other bitchat devices**
-- The bitchat app from the App Store, on an iPhone or a Mac. Tested with iOS and macOS. Android is not tested.
-  A debug build of bitchat (built in Xcode in debug mode) uses the testnet service UUID and does not find the Flipper.
-- Keep bitchat in the foreground on the iPhone. In the background, iOS moves service UUIDs into its overflow
-  area, where a non-Apple scanner cannot see them.
-- The Flipper has no clock of its own. It takes UTC from the first verified announce it receives. Until then
-  the title bar shows `clk?` and it cannot send.
-- For relaying, two bitchat devices must be in range: one connects to the Flipper, and the Flipper connects to
-  the other.
+## Use
 
-## Controls
+1. On the Flipper, open Apps > Bluetooth > bitchat.
+2. Open bitchat on the iPhone or the Mac. Keep it in the foreground on the iPhone: in the background, iOS hides
+   the bitchat service from other scanners.
+3. Wait for `linked` at the top right (a few seconds). The Flipper shows up in the bitchat app's people list under
+   the Flipper's name. On the first start, `clk?` shows until the first announce arrives.
+4. Push OK to send the preset message to `#mesh`, or hold OK to pick a private chat.
+
+### Controls
 
 The screen shows one chat at a time: `#mesh` (the public chat) or `@nick` (a private chat with that peer).
 
@@ -77,7 +77,7 @@ On the keyboard:
 
 The title bar:
 - Left: the chat on screen. ` *` follows it when another chat has new lines. In the chat list, those chats start with `* `.
-- Right: `linked` when a phone uses the Flipper's GATT server, else `adv`. `+1` when the Flipper has also connected to a second bitchat device. With two links, the Flipper relays between them. The second link needs ST's full BLE stack. `clk?` until the clock is known: nothing can be sent before that.
+- Right: `linked` when a bitchat device has connected to the Flipper, else `adv` (waiting). `+1` when the Flipper has also connected to a second bitchat device. With two links, the Flipper relays between them. `clk?` on the first start, until the Flipper has learned the time: nothing can be sent before that.
 
 What the chat shows:
 - In `#mesh`: `nick: text` is a public message. `nick (unverified)` is a message whose signature does not match the key in the sender's announce, or whose sender has not announced; its text is not shown. `me: text` is one you sent.
@@ -86,14 +86,25 @@ What the chat shows:
 - If there was no session with that peer, the Flipper starts the handshake first. The message goes out when it completes, or `no answer, not sent` shows after 10 s.
 - Errors show in every chat. Link changes show only in the title bar.
 
-Limits:
+### Limits
+
 - Only ASCII shows; other characters show as `?`.
 - Public messages: 5 at once, then 1 every 10 s, and the same text at most twice in 10 minutes. These limits match iOS, which hides messages over its own spam limits.
 - Private messages: at most 255 bytes. They are not stored, and sessions end when the app quits.
 
-## Build
+## Development
 
-Expects `../flipper-ble-scanner` next to this repo, already built (see [Prerequisites](#prerequisites)).
+| Milestone | State |
+|---|---|
+| 1. Radar: find phones advertising the bitchat service | done |
+| 2. Peripheral: advertise + GATT server, receive and decode frames from the phone | done |
+| 3. Identity (X25519 + Ed25519 on SD) and UTC clock | done |
+| 4. Announce: show up as a peer on the phone | done |
+| 5. Send and receive public messages (fragments, inflate) | done |
+| 6. Private chats (Noise XX, either side starts) | done |
+| 7. Relay: a second link to another device, frames forwarded between the two | done |
+
+Protocol notes for the Flipper: [docs/PROTOCOL.md](docs/PROTOCOL.md). Changes: [docs/changelog.md](docs/changelog.md).
 
 ```sh
 ./build.sh          # build app/bitchat.fap
