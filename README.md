@@ -7,6 +7,15 @@ internet and no phone network. The Flipper joins the bitchat mesh as a peer:
 - has end-to-end encrypted private chats with each peer (Noise XX, the same as the bitchat apps)
 - relays between two bitchat devices that cannot reach each other
 
+| | |
+|:-:|:-:|
+| ![public chat](docs/img/mesh.png) | ![private chat](docs/img/dm.png) |
+| `#mesh`, the public chat | a private chat, `me:` once delivered |
+| ![chat list](docs/img/chats.png) | ![keyboard](docs/img/keyboard.png) |
+| hold OK: pick the chat | OK: write, the preset is the default text |
+
+*Screenshots from the Flipper's own screen, over USB.*
+
 ## What you need
 
 - **A Flipper Zero with an SD card.** The app keeps its identity and the clock offset in `/ext/apps_data/bitchat/`.
