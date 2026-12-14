@@ -31,12 +31,28 @@ internet and no phone network. The Flipper joins the bitchat mesh as a peer:
   with, and on its first start it cannot send: it learns the time from another device.
   Android is not tested. A debug build of bitchat (built in Xcode) uses a different service ID and does not find
   the Flipper.
-- **A computer to install it:** macOS or Linux, with `git`, `python3` and `dfu-util`, a USB cable, and about
-  2 GB of disk. The app is not in the Flipper app catalog, because it needs custom firmware.
+- **A computer with [qFlipper](https://flipperzero.one/update)** and a USB cable. The app is not in the Flipper app
+  catalog, because it needs custom firmware.
 
 ## Install
 
-Close qFlipper first: it takes the Flipper's serial port.
+Flashing replaces the Flipper's firmware and its radio stack. It is recoverable (qFlipper repair, or install official
+Momentum again), but you do it at your own risk. Read
+[Heads up](https://github.com/yangbooom/flipper-ble-scanner#heads-up) first, and back up the Flipper in qFlipper.
+
+1. Download the firmware, `momentum-d3f89dfe-full-ble.tgz`, from the
+   [firmware release](https://github.com/yangbooom/flipper-ble-scanner/releases/tag/momentum-d3f89dfe-full-ble).
+2. In qFlipper, choose **Install from file** and pick the `.tgz`. Keep the Flipper on USB until it has restarted.
+3. Download `bitchat.fap` from the [latest release](https://github.com/yangbooom/flipper-bitchat/releases/latest).
+   In qFlipper's file manager, copy it to `SD Card/apps/Bluetooth/`.
+
+If the updater stops at "Waiting for SD card" or "Manifest pointer error", hold Back to cancel and see
+[the firmware repo's install notes](https://github.com/yangbooom/flipper-ble-scanner#install).
+
+### Build it yourself
+
+You need macOS or Linux, with `git`, `python3` and `dfu-util`, and about 2 GB of disk. Close qFlipper first: it takes
+the Flipper's serial port.
 
 1. Clone this repo and flipper-ble-scanner next to each other:
    ```sh
@@ -49,8 +65,6 @@ Close qFlipper first: it takes the Flipper's serial port.
    ./build.sh            # fetches Momentum dev d3f89dfe, applies the patch, builds
    ./build.sh flash-fw   # installs the full radio stack and the firmware through the updater
    ```
-   Read that repo's [Heads up](https://github.com/yangbooom/flipper-ble-scanner#heads-up) first. Flashing is
-   recoverable (qFlipper repair, or install official Momentum again), but you do it at your own risk.
 3. Build and install the app. It starts on the Flipper and stays in Apps > Bluetooth > bitchat:
    ```sh
    cd ../flipper-bitchat
