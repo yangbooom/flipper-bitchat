@@ -2,7 +2,7 @@
 // a local capture of real frames (rx.log lines; never committed: it identifies real devices):
 // cc -Wall -Wextra -fsanitize=address,undefined -I app -I tools app/proto.c app/lib/monocypher/*.c \
 //   app/lib/uzlib/*.c tools/proto_test.c -o /tmp/proto_test && /tmp/proto_test [captures/rx.log]
-#include <CommonCrypto/CommonDigest.h>
+#include "digest.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

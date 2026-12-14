@@ -1,3 +1,5 @@
+#include "session.h"
+#include "delivery.h"
 // bitchat peripheral: the phone connects, both sides announce, public messages go both ways.
 // every received frame is also appended as hex to /ext/apps_data/bitchat/rx.log for debugging.
 // one chat on screen at a time: #mesh (public) or @nick (private). keys: up/down scroll,
@@ -81,12 +83,7 @@ typedef struct {
     uint8_t relayed_next;
     uint32_t relay_count;
     uint64_t shown; // what the last redraw showed, see on_tick
-    struct {
-        uint32_t id; // hash of the message id
-        uint8_t row; // the first row of its "me." line
-        uint8_t chat; // the recipient's chat, 0 once marked
-    } sent_dm[8];
-    uint8_t sent_dm_next;
+    BcDelivery delivery[ROWS];
     uint8_t marks; // counts delivered marks, so the tick redraws
     uint8_t relay_buf[BC_RX_MAX];
     char rows[ROWS][ROW_LEN];
@@ -209,6 +206,7 @@ static void add_chat_line(App* app, uint8_t chat, const char* fmt, ...) {
     for(const uint8_t* c = (const uint8_t*)text; *c; c++) {
         if((*c & 0xC0) == 0x80) continue; // utf-8 continuation byte
         if(col == ROW_LEN - 1) {
+            app->delivery[app->row_next].pending = false;
             row = app->rows[app->row_next];
             app->row_chat[app->row_next] = chat;
             app->row_next = (app->row_next + 1) % ROWS;
@@ -383,25 +381,20 @@ static void send_dm_now(App* app, BcDm* dm, const char* text) {
     // "me." until the other side acknowledges it, then "me:"
     uint8_t row = app->row_next;
     add_chat_line(app, chat_of(app, dm->peer), "me. %s", text);
-    app->sent_dm[app->sent_dm_next].id = id_hash((const uint8_t*)id, strlen(id));
-    app->sent_dm[app->sent_dm_next].row = row;
-    app->sent_dm[app->sent_dm_next].chat = chat_of(app, dm->peer);
-    app->sent_dm_next = (app->sent_dm_next + 1) % COUNT_OF(app->sent_dm);
+    memcpy(app->delivery[row].uuid, r, sizeof(r));
+    app->delivery[row].pending = true;
 }
 
-// only the recipient's ack marks a message, once. the row may have been reused by newer lines
-// since: it must still be a "me." line of the same chat
 static void mark_delivered(App* app, const uint8_t* from, const uint8_t* id, size_t len) {
-    uint32_t h = id_hash(id, len);
     uint8_t chat = chat_of(app, from);
+    if(chat == CHAT_ALL) return;
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    for(size_t i = 0; i < COUNT_OF(app->sent_dm); i++) {
-        if(app->sent_dm[i].id != h || app->sent_dm[i].chat != chat || chat == CHAT_ALL) continue;
-        app->sent_dm[i].chat = 0;
-        uint8_t r = app->sent_dm[i].row;
-        if(app->row_chat[r] != chat || strncmp(app->rows[r], "me. ", 4) != 0) continue;
-        app->rows[r][2] = ':';
-        app->marks++;
+    for(size_t r = 0; r < ROWS; r++) {
+        if(app->row_chat[r] == chat && bc_delivery_ack(&app->delivery[r], id, len)) {
+            app->rows[r][2] = ':';
+            app->marks++;
+            break;
+        }
     }
     furi_mutex_release(app->mutex);
 }
@@ -428,7 +421,10 @@ static void handle_handshake(App* app, const BcFrame* f) {
         add_chat_line(app, chat_of(app, f->sender), "handshake failed");
         return;
     }
-    if(n > 0 && !send_directed(app, BC_NOISE_HANDSHAKE, f->sender, reply, n)) {
+    if(n > 0 && !bc_session_sent(
+                    dm, send_directed(app, BC_NOISE_HANDSHAKE, f->sender, reply, n), furi_get_tick())) {
+        if(app->dm_pending.active && !memcmp(app->dm_pending.peer, f->sender, BC_ID_LEN))
+            app->dm_pending.active = false;
         add_chat_line(app, chat_of(app, f->sender), "send failed");
         return;
     }
@@ -736,7 +732,8 @@ static void send_dm(App* app, const char* text) {
     furi_hal_random_fill_buf(e_sk, sizeof(e_sk));
     size_t n = dm ? bc_dm_initiate(dm, app->ident.noise_sk, e_sk, to, msg1, sizeof(msg1)) : 0;
     memset(e_sk, 0, sizeof(e_sk));
-    if(!n || !send_directed(app, BC_NOISE_HANDSHAKE, to, msg1, n)) {
+    if(!dm || !bc_session_sent(
+                  dm, n && send_directed(app, BC_NOISE_HANDSHAKE, to, msg1, n), furi_get_tick())) {
         add_chat_line(app, chat_of(app, to), dm ? "send failed" : "too many private chats");
         return;
     }
@@ -846,6 +843,8 @@ static void on_tick(void* ctx) {
         send_announce(app);
         app->next_announce = furi_get_tick() + furi_ms_to_ticks(10000);
     }
+    for(size_t i = 0; i < DM_SLOTS; i++)
+        bc_session_expire(&app->dm[i], furi_get_tick(), furi_ms_to_ticks(DM_WAIT_MS));
     if(app->dm_pending.active && furi_get_tick() - app->dm_pending.tick > furi_ms_to_ticks(DM_WAIT_MS)) {
         app->dm_pending.active = false;
         add_chat_line(app, chat_of(app, app->dm_pending.peer), "no answer, not sent");
