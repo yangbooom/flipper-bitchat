@@ -1,13 +1,14 @@
 // private chat (PROTOCOL.md 12) against the derived walk-through in 12.8, with an iOS-side
 // initiator built from app/noise.c.
-// cc -Wall -Wextra -fsanitize=address,undefined -I app -I tools app/dm.c app/noise.c app/proto.c \
-//   app/lib/monocypher/*.c app/lib/uzlib/*.c tools/dm_test.c -o /tmp/dm_test && /tmp/dm_test
-#include <CommonCrypto/CommonDigest.h>
+// Run with ./tools/test.sh
+#include "digest.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "dm.h"
+#include "session.h"
+#include "delivery.h"
 #include "lib/monocypher/monocypher.h"
 
 void bc_sha256(const uint8_t* d, size_t n, uint8_t out[32]) {
@@ -95,6 +96,12 @@ int main(void) {
     BcDm saved = dm;
     assert(bc_dm_handshake(&dm, flp_id, flp_s, flp_e, ios_id, m1, l1, m2, sizeof(m2)) == 96);
     assert(dm.ready && memcmp(dm.rx.k, saved.rx.k, 32) == 0);
+    BcDm rekey = dm;
+    assert(!bc_session_sent(&rekey, false, 1));
+    assert(rekey.ready && rekey.state == BcDmNone && !memcmp(saved.rx.k, rekey.rx.k, 32));
+    assert(bc_session_sent(&dm, true, 1));
+    bc_session_expire(&dm, 11, 10);
+    assert(dm.ready && dm.state == BcDmNone && !memcmp(saved.tx.k, dm.tx.k, 32));
     dm = saved;
     assert(eq(dm.rx.k, 32, "141399b149034c671cc52b0ec1fcb71262d7ad66908d693bebe61b7b96344a35"));
     assert(eq(dm.tx.k, 32, "60527cc7e2d79cdaddd51660085b843ccd6f6c53947fc6c3cf13a11b0eb9af74"));
@@ -137,6 +144,15 @@ int main(void) {
     memset(ir_e, 0x55, 32);
     size_t n1 = bc_dm_initiate(&fi, flp_s, flp_e, ios_id, m1, 32); // exactly msg1, as the app passes
     assert(n1 == 32 && fi.state == BcDmWaitMsg2);
+    BcDm failed = fi;
+    assert(!bc_session_sent(&failed, false, 0));
+    assert(bc_dm_slot(&failed, 1, wrong, true) == &failed);
+    failed = fi;
+    assert(bc_session_sent(&failed, true, UINT32_MAX - 5));
+    bc_session_expire(&failed, 3, 10);
+    assert(failed.state == BcDmWaitMsg2);
+    bc_session_expire(&failed, 4, 10);
+    assert(failed.state == BcDmNone);
     bc_noise_init(&ir, false, ios_s, ir_e, NULL, 0);
     assert(bc_noise_read(&ir, m1, n1, none, 0) == 0);
     size_t n2 = bc_noise_write(&ir, NULL, 0, m2, sizeof(m2));
@@ -145,6 +161,16 @@ int main(void) {
     assert(fi.state == BcDmWaitMsg2);
     int n3 = bc_dm_handshake(&fi, flp_id, flp_s, flp_e, ios_id, m2, n2, m3, 64);
     assert(n3 == 64 && fi.ready && fi.gen == 1);
+    failed = fi;
+    assert(!bc_session_sent(&failed, false, 0));
+    assert(!failed.ready && failed.state == BcDmNone);
+    BcDelivery entry = {.pending = true};
+    const uint8_t old[] = "00000000-0000-0000-0000-000000000000";
+    entry.uuid[0] = 1;
+    assert(!bc_delivery_ack(&entry, old, 36));
+    entry.uuid[0] = 0;
+    assert(bc_delivery_ack(&entry, old, 36));
+    assert(!bc_delivery_ack(&entry, old, 36));
     assert(bc_noise_read(&ir, m3, n3, none, 0) == 0);
     BcNoiseCipher ir_tx, ir_rx;
     assert(bc_noise_split(&ir, &ir_tx, &ir_rx));

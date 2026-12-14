@@ -21,6 +21,7 @@ typedef enum {
 typedef struct {
     uint8_t peer[BC_ID_LEN];
     BcDmState state; // handshake in progress
+    uint32_t started; // tick of last handshake transmission
     BcNoiseHs hs;
     bool ready; // tx/rx hold transport keys
     uint32_t gen; // counts completed handshakes

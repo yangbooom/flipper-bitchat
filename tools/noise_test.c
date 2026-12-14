@@ -1,7 +1,7 @@
 // Noise_XX_25519_ChaChaPoly_SHA256 against the cacophony vector (tools/noise_vector.h).
 // cc -Wall -Wextra -fsanitize=address,undefined -I app -I tools app/noise.c app/lib/monocypher/monocypher.c \
 //   tools/noise_test.c -o /tmp/noise_test && /tmp/noise_test
-#include <CommonCrypto/CommonDigest.h>
+#include "digest.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
