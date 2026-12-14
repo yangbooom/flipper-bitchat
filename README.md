@@ -7,6 +7,12 @@ internet and no phone network. The Flipper joins the bitchat mesh as a peer:
 - has end-to-end encrypted private chats with each peer (Noise XX, the same as the bitchat apps)
 - relays between two bitchat devices that cannot reach each other
 
+**Demo (1:13)** · A Flipper Zero and a Mac exchanging messages over Bluetooth LE.
+
+https://github.com/user-attachments/assets/a902799f-4a2d-4dc5-ba9f-d59909618431
+
+[How I built it](https://youngbum.kim/en/posts/flipper-bitchat/) · [한국어](https://youngbum.kim/posts/flipper-bitchat/)
+
 | | |
 |:-:|:-:|
 | ![public chat](docs/img/mesh.png) | ![private chat](docs/img/dm.png) |
